@@ -505,6 +505,40 @@ async function migrateVerifiedSnapshotOnce(){
   return true;
 }
 
+// V5.9.76: recover the verified batch catalogue if a previous local migration
+// left the batch collection completely empty. This is deliberately additive:
+// never overwrite an existing batch, product, purchase, bill or stock movement.
+async function recoverEmptyVerifiedBatchCatalogue(){
+ if(configured)return false;
+ const current=Array.isArray(get('batches',[]))?get('batches',[]):[];
+ if(current.length)return false;
+ const data=await decodeVerifiedSnapshot();
+ const source=Array.isArray(data?.collections?.batches)?data.collections.batches:[];
+ if(!source.length)return false;
+ const currentProducts=Array.isArray(get('products',[]))?get('products',[]):[];
+ const productById=new Map(currentProducts.map(p=>[String(p?.id||''),p]).filter(x=>x[0]));
+ const restored=[];
+ for(const original of source){
+   const pid=String(original?.productId||'');
+   const product=productById.get(pid);
+   if(!product)continue;
+   const row={...original};
+   // If this medicine has only one verified batch, retain the current product
+   // stock as the available quantity instead of replacing it with old stock.
+   const sameProduct=source.filter(b=>String(b?.productId||'')===pid);
+   if(sameProduct.length===1 && Number(product.stock||0)>=0)row.stock=Math.max(0,Number(product.stock||0));
+   restored.push(row);
+ }
+ if(!restored.length)return false;
+ batches=restored;
+ set('batches',batches);
+ // Recalculate only from the already stored purchase, bill, return and
+ // adjustment records using the app's existing stock ledger routine.
+ repairLocalStockConsistency();
+ console.warn('Recovered verified batch catalogue:',restored.length);
+ return true;
+}
+
 async function loadAll(force=false){
  await initLargeStorage();
  await migrateLegacyV1IntoV2();
@@ -513,6 +547,8 @@ async function loadAll(force=false){
  if(!configured){
    try{await migrateVerifiedSnapshotOnce()}catch(e){console.error('Verified snapshot migration failed:',e)}
    products=get('products',[]);currentOrders=get('orders',[]);purchases=get('purchases',[]);restoreMissingPurchaseSuppliersFromKnownBackup();batches=get('batches',[]);bills=get('bills',[]);customers=get('customers',[]);reminders=loadLocalReminders();suppliers=get('suppliers',[]);
+   try{await recoverEmptyVerifiedBatchCatalogue()}catch(e){console.error('Verified batch recovery failed:',e)}
+   batches=get('batches',[]);products=get('products',[]);
    renderAll();return
  }
  if(liveStarted&&!force){renderAll();schedulePendingBillSync();return}
@@ -1341,7 +1377,7 @@ window.renderPurchases=()=>{
  box.innerHTML='<div class="small">No purchases or products found for “'+esc(input.value)+'”.</div>';
 };
 
-function purchaseRow(p){const pid=esc(p.id||'');const returned=purchaseReturnRowsForPurchase(p.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty||r?.quantity||0)),0);const remaining=Math.max(0,Number(p.qty||p.quantity||0)-returned);return '<div class="itemrow"><b>'+esc(p.productName||p.medicine||p.name||'-')+'</b> • Qty '+Number(p.qty||0)+(returned?' • Returned '+returned+' • Remaining '+remaining:'')+'<br><span class="small">'+(p.manufacturer||p.manufacturerDetails?('Manufacturer: '+esc(p.manufacturer||p.manufacturerDetails)+' • '):'')+esc(p.supplier||p.supplierName||'-')+' • Batch '+esc(p.batchNumber||p.batch||'-')+' • Exp '+esc(p.expiryDate||'-')+' • Purchase ₹'+Number(p.purchasePrice||0).toFixed(2)+' + GST '+Number(p.purchaseGstRate||0).toFixed(2)+'% = ₹'+Number(p.purchasePriceWithGst??(Number(p.purchasePrice||0)*(1+Number(p.purchaseGstRate||0)/100))).toFixed(2)+'</span><div class="actions"><button class="secondary" type="button" data-view-purchase="${p.id}" onclick="window.viewPurchaseDetails(this.dataset.viewPurchase)">👁 View Purchase Details</button><button class="secondary" type="button" data-edit-purchase="'+pid+'" onclick="window.editPurchase(this.dataset.editPurchase)">✏️ Edit Purchase</button><button class="secondary" type="button" data-return-purchase="'+pid+'" onclick="window.returnPurchase(this.dataset.returnPurchase)">↩️ Return to Supplier</button><button class="danger" type="button" data-delete-purchase="'+pid+'" onclick="window.deletePurchase(this.dataset.deletePurchase)">🗑️ Delete Purchase</button></div></div>'}
+function purchaseRow(p){const pid=esc(p.id||'');const returned=purchaseReturnRowsForPurchase(p.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty||r?.quantity||0)),0);const remaining=Math.max(0,Number(p.qty||p.quantity||0)-returned);return '<div class="itemrow"><b>'+esc(p.productName||p.medicine||p.name||'-')+'</b> • Qty '+Number(p.qty||0)+(returned?' • Returned '+returned+' • Remaining '+remaining:'')+'<br><span class="small">'+(p.manufacturer||p.manufacturerDetails?('Manufacturer: '+esc(p.manufacturer||p.manufacturerDetails)+' • '):'')+esc(p.supplier||p.supplierName||'-')+' • Batch '+esc(p.batchNumber||p.batch||'-')+' • Exp '+esc(p.expiryDate||'-')+' • Purchase ₹'+Number(p.purchasePrice||0).toFixed(2)+' + GST '+Number(p.purchaseGstRate||0).toFixed(2)+'% = ₹'+Number(p.purchasePriceWithGst??(Number(p.purchasePrice||0)*(1+Number(p.purchaseGstRate||0)/100))).toFixed(2)+'</span><div class="actions"><button class="secondary" type="button" data-view-purchase="'+pid+'" onclick="window.viewPurchaseDetails(this.dataset.viewPurchase)">👁 View Purchase Details</button><button class="secondary" type="button" data-edit-purchase="'+pid+'" onclick="window.editPurchase(this.dataset.editPurchase)">✏️ Edit Purchase</button><button class="secondary" type="button" data-return-purchase="'+pid+'" onclick="window.returnPurchase(this.dataset.returnPurchase)">↩️ Return to Supplier</button><button class="danger" type="button" data-delete-purchase="'+pid+'" onclick="window.deletePurchase(this.dataset.deletePurchase)">🗑️ Delete Purchase</button></div></div>'}
 
 window.viewPurchaseDetails=id=>{
  const p=purchases.find(x=>String(x.id)===String(id));
