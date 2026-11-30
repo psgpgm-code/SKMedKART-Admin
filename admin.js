@@ -318,15 +318,6 @@ function applyPendingStockOverlay(){
 let pendingSyncTimer=null,pendingSyncRunning=false;
 async function syncPendingBills(){
  if(!configured||!db||pendingSyncRunning)return;
- // Always finish queued purchases before syncing bills. A bill may reference a
- // batch that is still being created by syncPendingPurchases().
- try{
-  await syncPendingPurchases();
-  if(getPendingPurchases().length){
-   console.warn('Bill sync deferred: purchase records are still waiting for Firebase sync.');
-   return;
-  }
- }catch(err){console.warn('Bill sync deferred until purchase sync completes:',err);return;}
  const pending=getPendingBills();if(!pending.length)return;
  pendingSyncRunning=true;
  try{
@@ -1084,15 +1075,11 @@ const PENDING_PURCHASES_KEY='skm_local_pending_purchases_v2';
 function getPendingPurchases(){return get(PENDING_PURCHASES_KEY,[])}
 function setPendingPurchases(v){set(PENDING_PURCHASES_KEY,v)}
 function mergePendingPurchases(remote){const map=new Map((remote||[]).map(x=>[String(x.id||''),x]));for(const x of getPendingPurchases()){const k=String(x.id||'');if(k&&!map.has(k))map.set(k,{...x,syncStatus:'Pending Firebase sync'})}return [...map.values()].sort((a,b)=>t(b.createdAt||b.purchaseDate)-t(a.createdAt||a.purchaseDate))}
-let pendingPurchaseSyncTimer=null,pendingPurchaseSyncRunning=false,pendingPurchaseSyncPromise=null;
+let pendingPurchaseSyncTimer=null,pendingPurchaseSyncRunning=false;
 async function syncPendingPurchases(){
- if(!configured||!db)return;
- // Share the in-flight promise so bill sync waits for the actual transaction
- // completion instead of returning early while a purchase sync is running.
- if(pendingPurchaseSyncPromise)return pendingPurchaseSyncPromise;
+ if(!configured||!db||pendingPurchaseSyncRunning)return;
  const pending=getPendingPurchases();if(!pending.length)return;
  pendingPurchaseSyncRunning=true;
- pendingPurchaseSyncPromise=(async()=>{
  try{
   const remaining=[];
   for(const purchase of pending){
@@ -1113,13 +1100,7 @@ async function syncPendingPurchases(){
   }
   setPendingPurchases(remaining);
   if(configured){const n=$('notice');if(n)n.innerHTML=remaining.length?'<b>☁️ Online + Billing Safe mode</b><br><span class="small">'+remaining.length+' purchase(s) saved safely on this phone and waiting for Firebase sync. Purchase entry remains available.</span>':'<b>☁️ Online + Billing Safe mode</b><br><span class="small">Firebase sync is active. Bills and purchases are saved on this phone first and synced automatically.</span>';}
- }finally{
-  pendingPurchaseSyncRunning=false;
-  pendingPurchaseSyncPromise=null;
-  renderAll();
- }
- })();
- return pendingPurchaseSyncPromise;
+ }finally{pendingPurchaseSyncRunning=false;renderAll()}
 }
 function schedulePendingPurchaseSync(){clearTimeout(pendingPurchaseSyncTimer);pendingPurchaseSyncTimer=setTimeout(()=>syncPendingPurchases().catch(console.error),1200)}
 window.addEventListener('online',schedulePendingPurchaseSync);
@@ -1361,6 +1342,8 @@ window.renderPurchases=()=>{
 };
 
 function purchaseRow(p){const pid=esc(p.id||'');const returned=purchaseReturnRowsForPurchase(p.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty||r?.quantity||0)),0);const remaining=Math.max(0,Number(p.qty||p.quantity||0)-returned);return '<div class="itemrow"><b>'+esc(p.productName||p.medicine||p.name||'-')+'</b> • Qty '+Number(p.qty||0)+(returned?' • Returned '+returned+' • Remaining '+remaining:'')+'<br><span class="small">'+(p.manufacturer||p.manufacturerDetails?('Manufacturer: '+esc(p.manufacturer||p.manufacturerDetails)+' • '):'')+esc(p.supplier||p.supplierName||'-')+' • Batch '+esc(p.batchNumber||p.batch||'-')+' • Exp '+esc(p.expiryDate||'-')+' • Purchase ₹'+Number(p.purchasePrice||0).toFixed(2)+' + GST '+Number(p.purchaseGstRate||0).toFixed(2)+'% = ₹'+Number(p.purchasePriceWithGst??(Number(p.purchasePrice||0)*(1+Number(p.purchaseGstRate||0)/100))).toFixed(2)+'</span><div class="actions"><button class="secondary" type="button" data-view-purchase="'+pid+'" onclick="window.viewPurchaseDetails(this.dataset.viewPurchase)">👁️ View Purchase Details</button><button class="secondary" type="button" data-edit-purchase="'+pid+'" onclick="window.editPurchase(this.dataset.editPurchase)">✏️ Edit Purchase</button><button class="secondary" type="button" data-return-purchase="'+pid+'" onclick="window.returnPurchase(this.dataset.returnPurchase)">↩️ Return to Supplier</button><button class="danger" type="button" data-delete-purchase="'+pid+'" onclick="window.deletePurchase(this.dataset.deletePurchase)">🗑️ Delete Purchase</button></div></div>'}
+
+
 window.viewPurchaseDetails=id=>{
  const p=purchases.find(x=>String(x.id)===String(id));
  if(!p)return alert('Purchase record not found.');
