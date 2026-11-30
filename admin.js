@@ -55,18 +55,23 @@ let scheduleFilter='H';
 let editingPurchaseId='';
 let effectiveStockCache=new Map();
 function rebuildEffectiveStockCache(){
-  const nameIds=new Map();
+  // Link batches to the product master by productId first. Some older batches
+  // have a blank or stale productName; trusting that text first hid valid stock
+  // from Home and Medicine Check even when the productId was correct.
+  const idToName=new Map(), nameIds=new Map();
   for(const p of products){
-    const n=normMedicineName(p.name);
-    if(n){if(!nameIds.has(n))nameIds.set(n,new Set());nameIds.get(n).add(String(p.id));}
+    const n=normMedicineName(p.name); if(!n)continue;
+    const id=String(p.id??''); if(id)idToName.set(id,n);
+    if(!nameIds.has(n))nameIds.set(n,new Set()); nameIds.get(n).add(id);
   }
   const totals=new Map();
   for(const b of batches){
-    if(Number(b.stock||0)<=0||expiryStatus(b)==='EXPIRED')continue;
-    const n=normMedicineName(b.productName);
-    if(n){totals.set(n,(totals.get(n)||0)+Math.max(0,Number(b.stock||0)));continue;}
+    const qty=Math.max(0,Number(b.stock||0));
+    if(qty<=0||expiryStatus(b)==='EXPIRED')continue;
     const pid=String(b.productId??'');
-    for(const [name,ids] of nameIds){if(ids.has(pid)){totals.set(name,(totals.get(name)||0)+Math.max(0,Number(b.stock||0)));break;}}
+    // ID is authoritative; use batch name only when the ID cannot be resolved.
+    const n=idToName.get(pid)||normMedicineName(b.productName||b.medicineName||b.medicine||b.name);
+    if(n)totals.set(n,(totals.get(n)||0)+qty);
   }
   for(const [n,ids] of nameIds){
     if(!totals.has(n)){
@@ -596,21 +601,24 @@ window.checkMedicineAvailability=()=>{
    const purchasePids=new Set(matchingPurchases.map(pu=>String(pu?.productId||'')).filter(Boolean));
    const purchaseBatches=new Set(matchingPurchases.map(pu=>normMedicineName(pu?.batchNumber||pu?.batch)).filter(Boolean));
    const relatedBatches=batches.filter(b=>{
-     if(ids.has(String(b.productId??''))||purchasePids.has(String(b.productId??'')))return true;
+     const bid=String(b?.productId??'');
+     if(ids.has(bid)||purchasePids.has(bid))return true;
      const batchNames=[b?.productName,b?.medicineName,b?.medicine,b?.name].map(normMedicineName).filter(Boolean);
      if(!!name&&batchNames.includes(name))return true;
+     // Legacy batch rows can have an old productId and no productName. Match
+     // their batch number only against purchases already tied to this medicine.
      const bn=normMedicineName(b?.batchNumber||b?.batch);
      return !!bn&&purchaseBatches.has(bn);
    });
    const usable=relatedBatches.filter(b=>Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED');
    const qty=usable.reduce((sum,b)=>sum+Math.max(0,Number(b.stock||0)),0);
    const productQty=group.reduce((sum,p)=>sum+Math.max(0,Number(p.stock||0)),0);
-   const effectiveQty=relatedBatches.length?qty:productQty;
+   const effectiveQty=qty>0?qty:(relatedBatches.length?0:Math.max(productQty,Number(effectiveStockCache.get(name)||0)));
    const near=usable.filter(b=>expiryStatus(b)==='NEAR EXPIRY').length;
    const status=effectiveQty>0?'Available':'Out of Stock';
    const statusGood=effectiveQty>0;
    const batchText=usable.length?usable.sort((a,b)=>t(a.expiryDate)-t(b.expiryDate)).map(b=>'<div class="small">Batch '+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+Number(b.stock||0)+'</div>').join(''):'<div class="small">'+(productQty>0?'Product stock is '+productQty+' but no matching saleable batch was found.':'No saleable batch stock available.')+'</div>';
-   return '<div class="'+(statusGood?'good':'zero')+'"><b>'+esc(representative.name||'Medicine')+'</b><span class="pill '+(statusGood?'':'bad')+'">'+status+(statusGood?' ✅':' ❌')+'</span><div style="margin-top:8px"><b>Current available stock: '+effectiveQty+'</b>'+(qty===0&&productQty>0?'<br><span class="small">⚠️ Product stock and batch stock are not linked correctly.</span>':'')+(near?'<br><span class="small">⚠️ '+near+' batch(es) near expiry</span>':'')+'</div><div style="margin-top:8px">'+batchText+'</div></div>';
+   return '<div class="'+(statusGood?'good':'zero')+'"><b>'+esc(representative.name||'Medicine')+'</b><span class="pill '+(statusGood?'':'bad')+'">'+status+(statusGood?' ✅':' ❌')+'</span><div style="margin-top:8px"><b>Current available stock: '+effectiveQty+'</b>'+(qty===0&&productQty>0&&effectiveQty===0?'<br><span class="small">⚠️ Product stock exists, but no matching available batch stock was found.</span>':'')+(near?'<br><span class="small">⚠️ '+near+' batch(es) near expiry</span>':'')+'</div><div style="margin-top:8px">'+batchText+'</div></div>';
  }).join('');
 };
 
