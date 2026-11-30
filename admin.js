@@ -318,6 +318,15 @@ function applyPendingStockOverlay(){
 let pendingSyncTimer=null,pendingSyncRunning=false;
 async function syncPendingBills(){
  if(!configured||!db||pendingSyncRunning)return;
+ // Always finish queued purchases before syncing bills. A bill may reference a
+ // batch that is still being created by syncPendingPurchases().
+ try{
+  await syncPendingPurchases();
+  if(getPendingPurchases().length){
+   console.warn('Bill sync deferred: purchase records are still waiting for Firebase sync.');
+   return;
+  }
+ }catch(err){console.warn('Bill sync deferred until purchase sync completes:',err);return;}
  const pending=getPendingBills();if(!pending.length)return;
  pendingSyncRunning=true;
  try{
@@ -1075,11 +1084,15 @@ const PENDING_PURCHASES_KEY='skm_local_pending_purchases_v2';
 function getPendingPurchases(){return get(PENDING_PURCHASES_KEY,[])}
 function setPendingPurchases(v){set(PENDING_PURCHASES_KEY,v)}
 function mergePendingPurchases(remote){const map=new Map((remote||[]).map(x=>[String(x.id||''),x]));for(const x of getPendingPurchases()){const k=String(x.id||'');if(k&&!map.has(k))map.set(k,{...x,syncStatus:'Pending Firebase sync'})}return [...map.values()].sort((a,b)=>t(b.createdAt||b.purchaseDate)-t(a.createdAt||a.purchaseDate))}
-let pendingPurchaseSyncTimer=null,pendingPurchaseSyncRunning=false;
+let pendingPurchaseSyncTimer=null,pendingPurchaseSyncRunning=false,pendingPurchaseSyncPromise=null;
 async function syncPendingPurchases(){
- if(!configured||!db||pendingPurchaseSyncRunning)return;
+ if(!configured||!db)return;
+ // Share the in-flight promise so bill sync waits for the actual transaction
+ // completion instead of returning early while a purchase sync is running.
+ if(pendingPurchaseSyncPromise)return pendingPurchaseSyncPromise;
  const pending=getPendingPurchases();if(!pending.length)return;
  pendingPurchaseSyncRunning=true;
+ pendingPurchaseSyncPromise=(async()=>{
  try{
   const remaining=[];
   for(const purchase of pending){
@@ -1100,7 +1113,13 @@ async function syncPendingPurchases(){
   }
   setPendingPurchases(remaining);
   if(configured){const n=$('notice');if(n)n.innerHTML=remaining.length?'<b>☁️ Online + Billing Safe mode</b><br><span class="small">'+remaining.length+' purchase(s) saved safely on this phone and waiting for Firebase sync. Purchase entry remains available.</span>':'<b>☁️ Online + Billing Safe mode</b><br><span class="small">Firebase sync is active. Bills and purchases are saved on this phone first and synced automatically.</span>';}
- }finally{pendingPurchaseSyncRunning=false;renderAll()}
+ }finally{
+  pendingPurchaseSyncRunning=false;
+  pendingPurchaseSyncPromise=null;
+  renderAll();
+ }
+ })();
+ return pendingPurchaseSyncPromise;
 }
 function schedulePendingPurchaseSync(){clearTimeout(pendingPurchaseSyncTimer);pendingPurchaseSyncTimer=setTimeout(()=>syncPendingPurchases().catch(console.error),1200)}
 window.addEventListener('online',schedulePendingPurchaseSync);
