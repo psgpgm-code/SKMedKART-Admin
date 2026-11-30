@@ -1341,46 +1341,46 @@ window.renderPurchases=()=>{
  box.innerHTML='<div class="small">No purchases or products found for “'+esc(input.value)+'”.</div>';
 };
 
-function purchaseRow(p){const pid=esc(p.id||'');const returned=purchaseReturnRowsForPurchase(p.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty||r?.quantity||0)),0);const remaining=Math.max(0,Number(p.qty||p.quantity||0)-returned);return '<div class="itemrow"><b>'+esc(p.productName||p.medicine||p.name||'-')+'</b> • Qty '+Number(p.qty||0)+(returned?' • Returned '+returned+' • Remaining '+remaining:'')+'<br><span class="small">'+(p.manufacturer||p.manufacturerDetails?('Manufacturer: '+esc(p.manufacturer||p.manufacturerDetails)+' • '):'')+esc(p.supplier||p.supplierName||'-')+' • Batch '+esc(p.batchNumber||p.batch||'-')+' • Exp '+esc(p.expiryDate||'-')+' • Purchase ₹'+Number(p.purchasePrice||0).toFixed(2)+' + GST '+Number(p.purchaseGstRate||0).toFixed(2)+'% = ₹'+Number(p.purchasePriceWithGst??(Number(p.purchasePrice||0)*(1+Number(p.purchaseGstRate||0)/100))).toFixed(2)+'</span><div class="actions"><button class="secondary" type="button" data-view-purchase="${p.id}" onclick="window.viewPurchaseDetails(this.dataset.viewPurchase)">👁 View Purchase Details</button><button class="secondary" type="button" data-edit-purchase="'+pid+'" onclick="window.editPurchase(this.dataset.editPurchase)">✏️ Edit Purchase</button><button class="secondary" type="button" data-return-purchase="'+pid+'" onclick="window.returnPurchase(this.dataset.returnPurchase)">↩️ Return to Supplier</button><button class="danger" type="button" data-delete-purchase="'+pid+'" onclick="window.deletePurchase(this.dataset.deletePurchase)">🗑️ Delete Purchase</button></div></div>'}
+function purchaseRow(p){const pid=esc(p.id||'');const returned=purchaseReturnRowsForPurchase(p.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty||r?.quantity||0)),0);const remaining=Math.max(0,Number(p.qty||p.quantity||0)-returned);return '<div class="itemrow"><b>'+esc(p.productName||p.medicine||p.name||'-')+'</b> • Qty '+Number(p.qty||0)+(returned?' • Returned '+returned+' • Remaining '+remaining:'')+'<br><span class="small">'+(p.manufacturer||p.manufacturerDetails?('Manufacturer: '+esc(p.manufacturer||p.manufacturerDetails)+' • '):'')+esc(p.supplier||p.supplierName||'-')+' • Batch '+esc(p.batchNumber||p.batch||'-')+' • Exp '+esc(p.expiryDate||'-')+' • Purchase ₹'+Number(p.purchasePrice||0).toFixed(2)+' + GST '+Number(p.purchaseGstRate||0).toFixed(2)+'% = ₹'+Number(p.purchasePriceWithGst??(Number(p.purchasePrice||0)*(1+Number(p.purchaseGstRate||0)/100))).toFixed(2)+'</span><div class="actions"><button class="secondary" type="button" data-view-purchase="'+pid+'" onclick="window.viewPurchaseDetails(this.dataset.viewPurchase)">👁 View Purchase Details</button><button class="secondary" type="button" data-edit-purchase="'+pid+'" onclick="window.editPurchase(this.dataset.editPurchase)">✏️ Edit Purchase</button><button class="secondary" type="button" data-return-purchase="'+pid+'" onclick="window.returnPurchase(this.dataset.returnPurchase)">↩️ Return to Supplier</button><button class="danger" type="button" data-delete-purchase="'+pid+'" onclick="window.deletePurchase(this.dataset.deletePurchase)">🗑️ Delete Purchase</button></div></div>'}
 
 window.viewPurchaseDetails=id=>{
- const p=purchases.find(x=>String(x.id)===String(id));
- if(!p)return alert('Purchase record not found.');
- const prod=products.find(x=>String(x.id)===String(p.productId));
- const rows=typeof purchaseReturnRowsForPurchase==='function'?purchaseReturnRowsForPurchase(p.id):[];
- const returned=rows.reduce((n,r)=>n+Math.max(0,Number(r?.qty??r?.quantity??0)),0);
- const qty=Math.max(0,Number(p.qty??p.quantity??0));
+ const purchase=purchases.find(x=>String(x.id)===String(id));
+ if(!purchase)return alert('Purchase record not found.');
+ const product=products.find(x=>String(x.id)===String(purchase.productId));
+ const returnedRows=purchaseReturnRowsForPurchase(purchase.id);
+ const returned=returnedRows.reduce((n,r)=>n+Math.max(0,Number(r?.qty??r?.quantity??0)),0);
+ const qty=Math.max(0,Number(purchase.qty??purchase.quantity??0));
  const remaining=Math.max(0,qty-returned);
- const pp=Number(p.purchasePrice??0);
- const gst=Number(p.purchaseGstRate??p.gstRate??0);
- const ppGst=Number(p.purchasePriceWithGst??(pp*(1+gst/100)));
+ const pp=Number(purchase.purchasePrice??0);
+ const gst=Number(purchase.purchaseGstRate??0);
+ const ppGst=Number(purchase.purchasePriceWithGst??(pp*(1+gst/100)));
  const val=v=>esc(String(v??'-'));
- const money=v=>Number(v??0).toFixed(2);
- const name=p.productName??p.medicine??p.name??prod?.name??'-';
- const category=p.category??p.cat??prod?.category??prod?.cat??'-';
- const schedule=p.schedule??prod?.schedule??'-';
+ const money2=v=>Number(v??0).toFixed(2);
+ const name=purchase.productName??purchase.medicine??purchase.name??product?.name??'-';
+ const category=purchase.category??purchase.cat??product?.category??product?.cat??'-';
+ const schedule=purchase.schedule??product?.schedule??'-';
  const html='<button class="secondary" style="float:right" type="button" onclick="closeBillView()">✕ Close</button>'+
- '<h3>👁 Purchase Details</h3>'+
- '<div class="small" style="line-height:1.8">'+
- '<b>Medicine:</b> '+val(name)+'<br>'+
- '<b>Purchase ID:</b> '+val(p.id)+'<br>'+
- '<b>Category:</b> '+val(category)+'<br>'+
- '<b>Schedule:</b> '+val(schedule)+'<br>'+
- '<b>Purchase Date:</b> '+val(p.purchaseDate??p.date)+'<br>'+
- '<b>Manufacturer:</b> '+val(p.manufacturer??prod?.manufacturer)+'<br>'+
- '<b>Supplier:</b> '+val(p.supplier??p.supplierName)+'<br>'+
- '<b>Invoice No:</b> '+val(p.invoiceNo??p.invoice)+'<br>'+
- '<b>Batch No:</b> '+val(p.batchNumber??p.batch)+'<br>'+
- '<b>Expiry Date:</b> '+val(p.expiryDate)+'<br>'+
- '<b>Quantity:</b> '+qty+'<br>'+
- '<b>Supplier Returned:</b> '+returned+'<br>'+
- '<b>Remaining from Purchase:</b> '+remaining+'<br>'+
- '<b>Purchase Price:</b> ₹'+money(pp)+'<br>'+
- '<b>GST:</b> '+money(gst)+'%<br>'+
- '<b>Purchase Price + GST:</b> ₹'+money(ppGst)+'<br>'+
- '<b>MRP:</b> ₹'+money(p.mrp??prod?.mrp)+'<br>'+
- '<b>Selling Price:</b> ₹'+money(p.sellingPrice??p.salePrice??prod?.sellingPrice)+
- '</div>';
+  '<h3>👁 Purchase Details</h3>'+
+  '<div class="small" style="line-height:1.9">'+
+  '<b>Medicine:</b> '+val(name)+'<br>'+
+  '<b>Purchase ID:</b> '+val(purchase.id)+'<br>'+
+  '<b>Category:</b> '+val(category)+'<br>'+
+  '<b>Schedule:</b> '+val(schedule)+'<br>'+
+  '<b>Purchase Date:</b> '+val(purchase.purchaseDate??purchase.date??purchase.createdAt)+'<br>'+
+  '<b>Manufacturer:</b> '+val(purchase.manufacturer??purchase.manufacturerDetails??product?.manufacturer)+'<br>'+
+  '<b>Supplier:</b> '+val(purchase.supplier??purchase.supplierName)+'<br>'+
+  '<b>Invoice No:</b> '+val(purchase.invoiceNo??purchase.invoice)+'<br>'+
+  '<b>Batch No:</b> '+val(purchase.batchNumber??purchase.batch)+'<br>'+
+  '<b>Expiry Date:</b> '+val(purchase.expiryDate)+'<br>'+
+  '<b>Purchase Quantity:</b> '+qty+'<br>'+
+  '<b>Supplier Returned:</b> '+returned+'<br>'+
+  '<b>Remaining Quantity:</b> '+remaining+'<br>'+
+  '<b>Purchase Price:</b> ₹'+money2(pp)+'<br>'+
+  '<b>GST:</b> '+money2(gst)+'%<br>'+
+  '<b>Purchase Price + GST:</b> ₹'+money2(ppGst)+'<br>'+
+  '<b>MRP:</b> ₹'+money2(purchase.mrp??product?.mrp)+'<br>'+
+  '<b>Selling Price:</b> ₹'+money2(purchase.sellingPrice??purchase.salePrice??product?.sellingPrice)+
+  '</div>';
  const modal=$('billModal'),body=$('billModalContent');
  if(!modal||!body)return alert('Purchase details view is unavailable.');
  body.innerHTML=html;
