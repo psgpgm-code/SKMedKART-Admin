@@ -777,12 +777,17 @@ showMedicineSuggestions('mcSearch','mcSuggest',p=>{if(p){$('mcSearch').value=p.n
 $('mcSearch')?.addEventListener('input',()=>{if($('mcSearch').value.trim())window.checkMedicineAvailability();else if($('mcResult'))$('mcResult').innerHTML='<div class="small">Search any medicine to check availability.</div>'});
 window.updateBatchOptions=()=>{
  const pid=String($('bMedicine').value||'');
- const selected=products.find(p=>String(p.id)===pid);
- const nameKey=normMedicineName(selected?.name);
- // Billing must show saleable batches belonging to every legacy duplicate row
- // of the same exact medicine name. Each option retains its real batch ID.
- const ids=new Set(products.filter(p=>nameKey&&normMedicineName(p.name)===nameKey).map(p=>String(p.id)));
- const bs=batches.filter(b=>(ids.has(String(b.productId||'')) || (!!nameKey&&normMedicineName(b.productName||b.medicineName||b.medicine||b.name)===nameKey))&&Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
+ // Only show batches owned by the exact selected product record.
+ // Matching by medicine name was mixing legacy duplicate product rows and
+ // making Billing display the same medicine's stock more than once.
+ const seenBatchIds=new Set();
+ const bs=batches.filter(b=>{
+   const bid=String(b?.id||'');
+   if(!pid||String(b?.productId||'')!==pid||!bid||seenBatchIds.has(bid))return false;
+   if(!(Number(b.stock||0)>0)||expiryStatus(b)==='EXPIRED')return false;
+   seenBatchIds.add(bid);
+   return true;
+ }).sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
  $('bBatch').innerHTML='<option value="">Select batch</option>'+bs.map(b=>'<option value="'+esc(b.id)+'">'+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+Number(b.stock||0)+'</option>').join('');
 };
 $('bBatch').addEventListener('change',()=>{const b=batches.find(x=>x.id===$('bBatch').value);if(b)$('bPrice').value=Number(b.sellingPrice||products.find(p=>String(p.id)===String(b.productId))?.price||0)});
