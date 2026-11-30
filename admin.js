@@ -55,11 +55,25 @@ let scheduleFilter='H';
 let editingPurchaseId='';
 let effectiveStockCache=new Map();
 function rebuildEffectiveStockCache(){
-  const totals=new Map();
+  const nameIds=new Map();
   for(const p of products){
-    const related=batchesForProduct(p);
-    const total=related.reduce((n,b)=>n+Math.max(0,Number(b?.stock||0)),0);
-    totals.set(String(p.id),related.length?total:Math.max(0,Number(p.stock||0)));
+    const n=normMedicineName(p.name);
+    if(n){if(!nameIds.has(n))nameIds.set(n,new Set());nameIds.get(n).add(String(p.id));}
+  }
+  const totals=new Map();
+  for(const b of batches){
+    if(Number(b.stock||0)<=0||expiryStatus(b)==='EXPIRED')continue;
+    const n=normMedicineName(b.productName);
+    if(n){totals.set(n,(totals.get(n)||0)+Math.max(0,Number(b.stock||0)));continue;}
+    const pid=String(b.productId??'');
+    for(const [name,ids] of nameIds){if(ids.has(pid)){totals.set(name,(totals.get(name)||0)+Math.max(0,Number(b.stock||0)));break;}}
+  }
+  for(const [n,ids] of nameIds){
+    if(!totals.has(n)){
+      let total=0;
+      for(const p of products)if(normMedicineName(p.name)===n)total+=Math.max(0,Number(p.stock||0));
+      totals.set(n,total);
+    }
   }
   effectiveStockCache=totals;
 }
@@ -581,7 +595,13 @@ window.checkMedicineAvailability=()=>{
    });
    const purchasePids=new Set(matchingPurchases.map(pu=>String(pu?.productId||'')).filter(Boolean));
    const purchaseBatches=new Set(matchingPurchases.map(pu=>normMedicineName(pu?.batchNumber||pu?.batch)).filter(Boolean));
-   const relatedBatches=group.flatMap(p=>batchesForProduct(p)).filter((b,i,a)=>a.findIndex(x=>String(x.id)===String(b.id))===i);
+   const relatedBatches=batches.filter(b=>{
+     if(ids.has(String(b.productId??''))||purchasePids.has(String(b.productId??'')))return true;
+     const batchNames=[b?.productName,b?.medicineName,b?.medicine,b?.name].map(normMedicineName).filter(Boolean);
+     if(!!name&&batchNames.includes(name))return true;
+     const bn=normMedicineName(b?.batchNumber||b?.batch);
+     return !!bn&&purchaseBatches.has(bn);
+   });
    const usable=relatedBatches.filter(b=>Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED');
    const qty=usable.reduce((sum,b)=>sum+Math.max(0,Number(b.stock||0)),0);
    const productQty=group.reduce((sum,p)=>sum+Math.max(0,Number(p.stock||0)),0);
@@ -609,27 +629,21 @@ function renderSelects(){
  updateBatchOptions();
 }
 function normMedicineName(value){return String(value||'').trim().toLowerCase().replace(/\s+/g,' ');}
-function batchesForProduct(p){
+function batchMatchesProduct(b,p){
+ const pid=String(p?.id??'');
  const name=normMedicineName(p?.name);
- const sameNameIds=new Set(products.filter(x=>name&&normMedicineName(x?.name)===name).map(x=>String(x.id??'')));
- const matchingPurchases=(purchases||[]).filter(x=>sameNameIds.has(String(x?.productId??'')) || (!!name&&normMedicineName(x?.productName||x?.medicine||x?.name)===name));
- const purchaseIds=new Set(matchingPurchases.map(x=>String(x?.productId??'')).filter(Boolean));
- const purchaseBatches=new Set(matchingPurchases.map(x=>normMedicineName(x?.batchNumber||x?.batch)).filter(Boolean));
- const productBatch=normMedicineName(p?.batch||p?.batchNumber);
- return batches.filter(b=>{
-   if(sameNameIds.has(String(b?.productId??'')) || purchaseIds.has(String(b?.productId??'')))return true;
-   const batchNames=[b?.productName,b?.medicineName,b?.medicine,b?.name].map(normMedicineName).filter(Boolean);
-   if(name&&batchNames.includes(name))return true;
-   const bn=normMedicineName(b?.batchNumber||b?.batch);
-   return (!!bn&&purchaseBatches.has(bn)) || (!!bn&&productBatch===bn);
- });
+ if(String(b?.productId??'')===pid)return true;
+ const batchNames=[b?.productName,b?.medicineName,b?.medicine,b?.name].map(normMedicineName).filter(Boolean);
+ return !!name && batchNames.includes(name);
 }
-function batchMatchesProduct(b,p){return batchesForProduct(p).some(x=>String(x?.id??'')===String(b?.id??''));}
+function batchesForProduct(p){
+ return batches.filter(b=>batchMatchesProduct(b,p));
+}
 function effectiveMedicineStock(p){
  const pid=String(p?.id??'');
  if(!pid)return 0;
  if(effectiveStockCache.has(pid))return effectiveStockCache.get(pid);
- const related=batchesForProduct(p);
+ const related=batches.filter(b=>String(b?.productId??'')===pid);
  const total=related.reduce((n,b)=>n+Math.max(0,Number(b?.stock||0)),0);
  const value=related.length?total:Math.max(0,Number(p?.stock||0));
  effectiveStockCache.set(pid,value);return value;
@@ -660,7 +674,8 @@ function showMedicineSuggestions(inputId,boxId,onPick){
    if(!list.length){box.innerHTML='<div class="medicineOption"><small>No medicine found</small></div>';box.classList.add('show');return}
    box.innerHTML=list.map(p=>{
      const sameName=products.filter(x=>normMedicineName(x.name)===normMedicineName(p.name));
-     const related=batchesForProduct(p);
+     const ids=new Set(sameName.map(x=>String(x.id)));
+     const related=batches.filter(b=>ids.has(String(b.productId||'')) || normMedicineName(b.productName||b.medicineName||b.medicine||b.name)===normMedicineName(p.name));
      const available=related.length
        ? related.filter(b=>Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').reduce((sum,b)=>sum+Number(b.stock||0),0)
        : sameName.reduce((sum,x)=>sum+Math.max(0,Number(x.stock||0)),0);
@@ -700,8 +715,12 @@ $('mcSearch')?.addEventListener('input',()=>{if($('mcSearch').value.trim())windo
 window.updateBatchOptions=()=>{
  const pid=String($('bMedicine').value||'');
  const selected=products.find(p=>String(p.id)===pid);
- const bs=(selected?batchesForProduct(selected):[]).filter(b=>Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
- $('bBatch').innerHTML='<option value="">'+(selected?(bs.length?'Select batch':'No available batch stock'):'Select medicine first')+'</option>'+bs.map(b=>'<option value="'+esc(b.id)+'">'+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+Number(b.stock||0)+'</option>').join('');
+ const nameKey=normMedicineName(selected?.name);
+ // Billing must show saleable batches belonging to every legacy duplicate row
+ // of the same exact medicine name. Each option retains its real batch ID.
+ const ids=new Set(products.filter(p=>nameKey&&normMedicineName(p.name)===nameKey).map(p=>String(p.id)));
+ const bs=batches.filter(b=>(ids.has(String(b.productId||'')) || (!!nameKey&&normMedicineName(b.productName||b.medicineName||b.medicine||b.name)===nameKey))&&Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
+ $('bBatch').innerHTML='<option value="">Select batch</option>'+bs.map(b=>'<option value="'+esc(b.id)+'">'+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+Number(b.stock||0)+'</option>').join('');
 };
 $('bBatch').addEventListener('change',()=>{const b=batches.find(x=>x.id===$('bBatch').value);if(b)$('bPrice').value=Number(b.sellingPrice||products.find(p=>String(p.id)===String(b.productId))?.price||0)});
 window.addBillItem=()=>{
@@ -709,7 +728,7 @@ window.addBillItem=()=>{
  const selectedPid=$('bMedicine').value,bid=$('bBatch').value,qty=Math.max(1,Number($('bQty').value)||1),price=Math.max(0,Number($('bPrice').value)||0);
  const b=batches.find(x=>String(x.id)===String(bid));
  // The chosen batch's owning product ID is authoritative for stock deductions.
- const batchOwner=products.find(x=>String(x.id)===String(b?.productId||''));const p=batchOwner||products.find(x=>String(x.id)===String(selectedPid));const pid=String(p?.id||selectedPid);
+ const pid=String(b?.productId||selectedPid);const p=products.find(x=>String(x.id)===pid)||products.find(x=>String(x.id)===String(selectedPid));
  if(!p||!b)return alert('Select medicine and batch.');
  if(expiryStatus(b)==='EXPIRED')return alert('Expired batch cannot be billed.');
  const already=billCart.filter(x=>String(x.batchId)===String(bid)).reduce((sum,x)=>sum+Number(x.qty||0),0);
@@ -1323,7 +1342,6 @@ window.renderPurchases=()=>{
 };
 
 function purchaseRow(p){const pid=esc(p.id||'');const returned=purchaseReturnRowsForPurchase(p.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty||r?.quantity||0)),0);const remaining=Math.max(0,Number(p.qty||p.quantity||0)-returned);return '<div class="itemrow"><b>'+esc(p.productName||p.medicine||p.name||'-')+'</b> • Qty '+Number(p.qty||0)+(returned?' • Returned '+returned+' • Remaining '+remaining:'')+'<br><span class="small">'+(p.manufacturer||p.manufacturerDetails?('Manufacturer: '+esc(p.manufacturer||p.manufacturerDetails)+' • '):'')+esc(p.supplier||p.supplierName||'-')+' • Batch '+esc(p.batchNumber||p.batch||'-')+' • Exp '+esc(p.expiryDate||'-')+' • Purchase ₹'+Number(p.purchasePrice||0).toFixed(2)+' + GST '+Number(p.purchaseGstRate||0).toFixed(2)+'% = ₹'+Number(p.purchasePriceWithGst??(Number(p.purchasePrice||0)*(1+Number(p.purchaseGstRate||0)/100))).toFixed(2)+'</span><div class="actions"><button class="secondary" type="button" data-view-purchase="'+pid+'" onclick="window.viewPurchaseDetails(this.dataset.viewPurchase)">👁️ View Purchase Details</button><button class="secondary" type="button" data-edit-purchase="'+pid+'" onclick="window.editPurchase(this.dataset.editPurchase)">✏️ Edit Purchase</button><button class="secondary" type="button" data-return-purchase="'+pid+'" onclick="window.returnPurchase(this.dataset.returnPurchase)">↩️ Return to Supplier</button><button class="danger" type="button" data-delete-purchase="'+pid+'" onclick="window.deletePurchase(this.dataset.deletePurchase)">🗑️ Delete Purchase</button></div></div>'}
-
 window.viewPurchaseDetails=id=>{
  const p=purchases.find(x=>String(x.id)===String(id));
  if(!p)return alert('Purchase record not found.');
