@@ -53,8 +53,8 @@ let roundOffEnabled=(()=>{try{return localStorage.getItem(ROUND_OFF_KEY)==='1'}c
 
 let scheduleFilter='H';
 let editingPurchaseId='';
-let effectiveStockCache=new Map();let billingLedgerCache=new Map(),purchaseReturnMovementCache=null;
-function invalidateBillingLedgerCache(){billingLedgerCache.clear();purchaseReturnMovementCache=null}
+let effectiveStockCache=new Map();let billingLedgerCache=new Map(),purchaseReturnMovementCache=null,billingLedgerSourceIndex=null;
+function invalidateBillingLedgerCache(){billingLedgerCache.clear();purchaseReturnMovementCache=null;billingLedgerSourceIndex=null}
 function rebuildEffectiveStockCache(){
   const nameIds=new Map();
   for(const p of products){
@@ -158,7 +158,7 @@ async function migrateLegacyV1IntoV2(){
 
 async function recoverBillsIfEmpty(){if(Array.isArray(largeCache.bills)&&largeCache.bills.length)return;try{const data=await decodeVerifiedSnapshot();const snap=data?.collections?.bills;if(Array.isArray(snap)&&snap.length){largeCache.bills=mergeLarge([],snap);await writeLarge('bills',largeCache.bills)}}catch(e){console.warn('Bill recovery skipped',e)}}
 const get=(k,d)=>{if(LARGE_KEYS.has(k)&&largeReady)return Array.isArray(largeCache[k])?largeCache[k]:d;try{return JSON.parse(localStorage.getItem(K+k)||JSON.stringify(d))}catch{return d}};
-const set=(k,v)=>{if(LARGE_KEYS.has(k)){largeCache[k]=Array.isArray(v)?v:v;writeLarge(k,largeCache[k]).catch(e=>console.error('Storage write failed for '+k,e));if(k==='products'||k==='batches')scheduleCatalogPublish();return}localStorage.setItem(K+k,JSON.stringify(v))};
+const set=(k,v)=>{if(['products','batches','bills','purchases','stockMovements','purchaseReturns'].includes(k))invalidateBillingLedgerCache();if(LARGE_KEYS.has(k)){largeCache[k]=Array.isArray(v)?v:v;writeLarge(k,largeCache[k]).catch(e=>console.error('Storage write failed for '+k,e));if(k==='products'||k==='batches')scheduleCatalogPublish();return}localStorage.setItem(K+k,JSON.stringify(v))};
 const REMINDER_DURABLE_KEY='skm_customer_reminders_durable_v2';
 function persistReminders(rows){
   const safe=Array.isArray(rows)?rows:[];
@@ -680,7 +680,24 @@ window.checkMedicineAvailability=()=>{
 };
 
 function expiryStatus(b){const x=t(b.expiryDate),now=Date.now(),soon=now+60*864e5;return !x?'NO EXPIRY':x<now?'EXPIRED':x<=soon?'NEAR EXPIRY':'OK'}
-function renderDashboard(){const low=products.filter(p=>effectiveMedicineStock(p)<=Number(p.lowStockLevel??10)),zero=products.filter(p=>effectiveMedicineStock(p)<=0),exp=batches.filter(b=>['EXPIRED','NEAR EXPIRY'].includes(expiryStatus(b)));const sales=bills.filter(b=>!b.returned&&String(b.billDate||'')===today()).reduce((s,b)=>s+Number(b.grandTotal||0),0);$('lowCount').textContent=low.length;$('expiryCount').textContent=exp.length;$('salesCount').textContent=money(sales);const bc=$('batchCount');if(bc){const keys=new Set(batches.map(b=>String(b?.productId||'')+'|'+String(b?.batchNumber||b?.batch||'').trim().toUpperCase()).filter(x=>!x.startsWith('|')));bc.textContent=keys.size;}const effectiveStockById=new Map(products.map(p=>[String(p.id),Math.max(0,effectiveMedicineStock(p))]));const zeroAlerts=zero;const lowAlerts=low.filter(p=>!zeroAlerts.includes(p));const catKey=p=>{const raw=String(p?.cat||p?.category||'Human Medicines').trim();const l=raw.toLowerCase();if(l.includes('veterinary'))return 'Veterinary';if(l.includes('human'))return 'Human Medicines';if(l.includes('baby'))return 'Baby Care';if(l.includes('pet'))return 'Pet Products';if(l.includes('health'))return 'Health';if(l.includes('device'))return 'Devices';if(l.includes('cosmetic'))return 'Cosmetics';return raw||'Other';};const catLabel={"Human Medicines":"💊 HUMAN MEDICINES","Veterinary":"🐾 VETERINARY MEDICINES","Baby Care":"👶 BABY PRODUCTS","Pet Products":"🐶 PET PRODUCTS","Health":"🩺 HEALTH CARE","Devices":"🩹 MEDICAL DEVICES","Cosmetics":"💄 COSMETICS",Other:"📦 OTHER"};const groups={};[...zeroAlerts.map(p=>({...p,__kind:'OUT OF STOCK'})),...lowAlerts.map(p=>({...p,__kind:'LOW STOCK'}))].forEach(p=>{const c=catKey(p);(groups[c]||(groups[c]=[])).push(p)});const alerts=[];Object.keys(groups).sort((a,b)=>{const order=['Human Medicines','Veterinary','Baby Care','Pet Products','Health','Devices','Cosmetics','Other'];return (order.indexOf(a)<0?99:order.indexOf(a))-(order.indexOf(b)<0?99:order.indexOf(b))}).forEach(c=>{alerts.push('<div style="font-weight:800;font-size:16px;margin:12px 0 6px">'+esc(catLabel[c]||c)+'</div>');groups[c].forEach(p=>{const effective=effectiveStockById.get(String(p.id))||0;alerts.push('<div class="warning">'+esc(p.__kind+': '+p.name+' ('+effective+')')+'</div>')})});exp.forEach(b=>alerts.push('<div class="warning">'+esc(expiryStatus(b)+': '+(b.productName||b.productId)+' • Batch '+(b.batchNumber||'-')+' • '+b.expiryDate)+'</div>'));$('alerts').innerHTML=alerts.join('')||'<div class="good">No urgent stock or expiry alerts.</div>';
+function getNearExpiryStockBatches(){
+ const ownerById=new Map(products.map(p=>[String(p.id||''),p])),ownerByName=new Map();
+ for(const p of products){const key=normMedicineName(p.name);if(key&&!ownerByName.has(key))ownerByName.set(key,p)}
+ const ledgerByName=new Map(),out=[];
+ for(const b of batches){
+   if(expiryStatus(b)!=='NEAR EXPIRY')continue;
+   const owner=ownerById.get(String(b.productId||''))||ownerByName.get(normMedicineName(b.productName||b.medicineName||b.name));let available=Math.max(0,Number(b.stock||0));
+   if(owner){
+     const key=normMedicineName(owner.name)||String(owner.id||'');
+     let ledger=ledgerByName.get(key);
+     if(!ledgerByName.has(key)){ledger=billingBatchLedger(owner);ledgerByName.set(key,ledger)}
+     if(ledger)available=ledger.has(String(b.id))?Math.max(0,Number(ledger.get(String(b.id))||0)):0;
+   }
+   if(available>0)out.push({...b,__alertStock:available});
+ }
+ return out;
+}
+function renderDashboard(){const low=products.filter(p=>effectiveMedicineStock(p)<=Number(p.lowStockLevel??10)),zero=products.filter(p=>effectiveMedicineStock(p)<=0),exp=getNearExpiryStockBatches();const sales=bills.filter(b=>!b.returned&&String(b.billDate||'')===today()).reduce((s,b)=>s+Number(b.grandTotal||0),0);$('lowCount').textContent=low.length;$('expiryCount').textContent=exp.length;$('salesCount').textContent=money(sales);const bc=$('batchCount');if(bc){const keys=new Set(batches.map(b=>String(b?.productId||'')+'|'+String(b?.batchNumber||b?.batch||'').trim().toUpperCase()).filter(x=>!x.startsWith('|')));bc.textContent=keys.size;}const effectiveStockById=new Map(products.map(p=>[String(p.id),Math.max(0,effectiveMedicineStock(p))]));const zeroAlerts=zero;const lowAlerts=low.filter(p=>!zeroAlerts.includes(p));const catKey=p=>{const raw=String(p?.cat||p?.category||'Human Medicines').trim();const l=raw.toLowerCase();if(l.includes('veterinary'))return 'Veterinary';if(l.includes('human'))return 'Human Medicines';if(l.includes('baby'))return 'Baby Care';if(l.includes('pet'))return 'Pet Products';if(l.includes('health'))return 'Health';if(l.includes('device'))return 'Devices';if(l.includes('cosmetic'))return 'Cosmetics';return raw||'Other';};const catLabel={"Human Medicines":"💊 HUMAN MEDICINES","Veterinary":"🐾 VETERINARY MEDICINES","Baby Care":"👶 BABY PRODUCTS","Pet Products":"🐶 PET PRODUCTS","Health":"🩺 HEALTH CARE","Devices":"🩹 MEDICAL DEVICES","Cosmetics":"💄 COSMETICS",Other:"📦 OTHER"};const groups={};[...zeroAlerts.map(p=>({...p,__kind:'OUT OF STOCK'})),...lowAlerts.map(p=>({...p,__kind:'LOW STOCK'}))].forEach(p=>{const c=catKey(p);(groups[c]||(groups[c]=[])).push(p)});const alerts=[];Object.keys(groups).sort((a,b)=>{const order=['Human Medicines','Veterinary','Baby Care','Pet Products','Health','Devices','Cosmetics','Other'];return (order.indexOf(a)<0?99:order.indexOf(a))-(order.indexOf(b)<0?99:order.indexOf(b))}).forEach(c=>{alerts.push('<div style="font-weight:800;font-size:16px;margin:12px 0 6px">'+esc(catLabel[c]||c)+'</div>');groups[c].forEach(p=>{const effective=effectiveStockById.get(String(p.id))||0;alerts.push('<div class="warning">'+esc(p.__kind+': '+p.name+' ('+effective+')')+'</div>')})});exp.forEach(b=>alerts.push('<div class="warning">'+esc('NEAR EXPIRY: '+(b.productName||b.productId)+' • Batch '+(b.batchNumber||'-')+' • '+b.expiryDate+' • Stock '+b.__alertStock)+'</div>'));$('alerts').innerHTML=alerts.join('')||'<div class="good">No urgent stock or expiry alerts.</div>';
 $('recentBills').innerHTML=bills.slice(0,10).map(b=>billRow(b,true)).join('')||'<div class="small">No bills yet.</div>'}
 function renderSelects(){
  const selected=$('bMedicine').value,selectedPu=$('puProduct').value;
@@ -705,7 +722,9 @@ function effectiveMedicineStock(p){
  const pid=String(p?.id??'');
  if(!pid)return 0;
  if(effectiveStockCache.has(pid))return effectiveStockCache.get(pid);
- const related=batches.filter(b=>String(b?.productId??'')===pid);
+ const sourceIndex=buildBillingLedgerSourceIndex(),nameKey=normMedicineName(p?.name),ids=new Set(sourceIndex.productIdsByName.get(nameKey)||[pid]);
+ if(!ids.has(pid))ids.add(pid);
+ const related=sourceIndex.batchesByProduct.get(pid)||[];
  const ledger=billingBatchLedger(p);
  const total=related.reduce((n,b)=>{const bid=String(b?.id||'');return n+Math.max(0,Number(ledger&&ledger.has(bid)?ledger.get(bid):b?.stock||0));},0);
  const value=related.length?total:Math.max(0,Number(p?.stock||0));
@@ -736,9 +755,10 @@ function showMedicineSuggestions(inputId,boxId,onPick){
    const list=medicineMatches(input.value);
    if(!list.length){box.innerHTML='<div class="medicineOption"><small>No medicine found</small></div>';box.classList.add('show');return}
    box.innerHTML=list.map(p=>{
-     const sameName=products.filter(x=>normMedicineName(x.name)===normMedicineName(p.name));
-     const ids=new Set(sameName.map(x=>String(x.id)));
-     const related=batches.filter(b=>ids.has(String(b.productId||'')) || normMedicineName(b.productName||b.medicineName||b.medicine||b.name)===normMedicineName(p.name));
+     const sourceIndex=buildBillingLedgerSourceIndex(),nameKey=normMedicineName(p.name);
+     const ids=new Set(sourceIndex.productIdsByName.get(nameKey)||[String(p.id||'')]);
+     const sameName=sourceIndex.productsByName.get(nameKey)||[p];
+     const related=indexedLedgerRows(sourceIndex,sourceIndex.batchesByProduct,sourceIndex.batchesByName,ids,nameKey);
      const ledger=billingBatchLedger(p);
      const available=ledger
        ? related.filter(b=>expiryStatus(b)!=='EXPIRED').reduce((sum,b)=>sum+Math.max(0,Number(ledger.get(String(b.id))||0)),0)
@@ -776,6 +796,41 @@ showMedicineSuggestions('bMedicineSearch','bMedicineSuggest',pickBillMedicine);
 showMedicineSuggestions('puProductSearch','puMedicineSuggest',pickPurchaseMedicine);
 showMedicineSuggestions('mcSearch','mcSuggest',p=>{if(p){$('mcSearch').value=p.name;window.checkMedicineAvailability()}});
 $('mcSearch')?.addEventListener('input',()=>{if($('mcSearch').value.trim())window.checkMedicineAvailability();else if($('mcResult'))$('mcResult').innerHTML='<div class="small">Search any medicine to check availability.</div>'});
+function buildBillingLedgerSourceIndex(){
+ if(billingLedgerSourceIndex)return billingLedgerSourceIndex;
+ const byProduct=new Map(),byName=new Map(),billItemsByProduct=new Map(),billItemsByName=new Map(),movesByProduct=new Map(),batchesByProduct=new Map(),batchesByName=new Map(),batchById=new Map(),productIdsByName=new Map(),productsById=new Map(),productsByName=new Map();
+ const add=(map,key,value)=>{if(!key)return;let a=map.get(key);if(!a)map.set(key,a=[]);a.push(value)};
+ const norm=x=>normMedicineName(x?.productName||x?.medicineName||x?.name||x?.medicine);
+ const pid=x=>String(x?.productId||x?.productID||'');
+ for(const p of products){const id=String(p?.id||''),name=normMedicineName(p?.name);if(id)productsById.set(id,p);if(name){add(productsByName,name,p);add(productIdsByName,name,id)}}
+ const seenPurchases=new Set();
+ for(const pu of purchases){
+   const id=String(pu?.id||'');if(id&&seenPurchases.has(id))continue;if(id)seenPurchases.add(id);
+   add(byProduct,pid(pu),pu);add(byName,norm(pu),pu);
+ }
+ const seenBills=new Set();
+ for(const bill of bills){
+   const billId=String(bill?.id||bill?.invoiceNumber||'');if(billId&&seenBills.has(billId))continue;if(billId)seenBills.add(billId);
+   for(const it of (bill?.items||[])){
+     const pair={bill,it};add(billItemsByProduct,pid(it),pair);add(billItemsByName,norm(it),pair);
+   }
+ }
+ for(const b of batches){
+   const id=String(b?.id||'');if(id)batchById.set(id,b);
+   add(batchesByProduct,String(b?.productId||''),b);
+   add(batchesByName,normMedicineName(b?.productName||b?.medicineName||b?.medicine||b?.name),b);
+ }
+ if(!purchaseReturnMovementCache)purchaseReturnMovementCache=(get('stockMovements',[])||[]).filter(m=>String(m?.type||'').toUpperCase()==='PURCHASE_RETURN');
+ for(const m of purchaseReturnMovementCache)add(movesByProduct,String(m?.productId||''),m);
+ billingLedgerSourceIndex={byProduct,byName,billItemsByProduct,billItemsByName,movesByProduct,batchesByProduct,batchesByName,batchById,productIdsByName,productsById,productsByName,movesWithoutProduct:purchaseReturnMovementCache.filter(m=>!String(m?.productId||''))};
+ return billingLedgerSourceIndex;
+}
+function indexedLedgerRows(index,byProduct,byName,ids,nameKey){
+ const out=[],seen=new Set();
+ for(const id of ids)for(const row of (byProduct.get(String(id))||[]))if(!seen.has(row)){seen.add(row);out.push(row)}
+ if(nameKey)for(const row of (byName.get(nameKey)||[]))if(!seen.has(row)){seen.add(row);out.push(row)}
+ return out;
+}
 function billingBatchLedger(selectedProduct){
  if(!selectedProduct)return null;
  const cacheKey=normMedicineName(selectedProduct.name)||String(selectedProduct.id||'');
@@ -784,7 +839,8 @@ function billingBatchLedger(selectedProduct){
  // remaining quantity to a single real batch row. This prevents stale duplicate
  // batch documents from being added on top of the ledger balance.
  const nameKey=normMedicineName(selectedProduct.name);
- const ids=new Set(products.filter(p=>nameKey&&normMedicineName(p.name)===nameKey).map(p=>String(p.id||'')));
+ const sourceIndex=buildBillingLedgerSourceIndex();
+ const ids=new Set(sourceIndex.productIdsByName.get(nameKey)||[]);
  if(selectedProduct.id)ids.add(String(selectedProduct.id));
  const itemMatches=x=>{
    const pid=String(x?.productId||x?.productID||'');
@@ -794,32 +850,26 @@ function billingBatchLedger(selectedProduct){
  };
  const batchKey=x=>{
    let bn=normMedicineName(x?.batchNumber||x?.batch);
-   if(!bn&&x?.batchId){const b=batches.find(z=>String(z.id)===String(x.batchId));bn=normMedicineName(b?.batchNumber||b?.batch)}
+   if(!bn&&x?.batchId){const b=sourceIndex.batchById.get(String(x.batchId));bn=normMedicineName(b?.batchNumber||b?.batch)}
    return bn;
  };
  const purchased=new Map(),sold=new Map(),purchaseBatchIds=new Map(),returned=new Map();
- const seenPurchase=new Set();
- for(const pu of purchases){
-   const id=String(pu?.id||'');if(id&&seenPurchase.has(id))continue;if(id)seenPurchase.add(id);
+ for(const pu of indexedLedgerRows(sourceIndex,sourceIndex.byProduct,sourceIndex.byName,ids,nameKey)){
    if(!itemMatches(pu))continue;
    const k=batchKey(pu),q=Math.max(0,Number(pu?.qty??pu?.quantity??0));if(!k||!q)continue;
    purchased.set(k,(purchased.get(k)||0)+q);
    if(pu?.batchId){if(!purchaseBatchIds.has(k))purchaseBatchIds.set(k,new Set());purchaseBatchIds.get(k).add(String(pu.batchId))}
  }
  if(!purchased.size){billingLedgerCache.set(cacheKey,null);return null}
- const seenBills=new Set();
- for(const bill of bills){
-   const billId=String(bill?.id||bill?.invoiceNumber||'');if(billId&&seenBills.has(billId))continue;if(billId)seenBills.add(billId);
-   if(bill?.returned)continue;
-   for(const it of (bill?.items||[])){
-     if(!itemMatches(it))continue;
-     const k=batchKey(it),q=Math.max(0,Number(it?.qty??it?.quantity??0));if(k&&q)sold.set(k,(sold.get(k)||0)+q);
-   }
+ const indexedBillItems=indexedLedgerRows(sourceIndex,sourceIndex.billItemsByProduct,sourceIndex.billItemsByName,ids,nameKey);
+ for(const pair of indexedBillItems){
+   const bill=pair.bill,it=pair.it;if(bill?.returned||!itemMatches(it))continue;
+   const k=batchKey(it),q=Math.max(0,Number(it?.qty??it?.quantity??0));if(k&&q)sold.set(k,(sold.get(k)||0)+q);
  }
  const purchaseReturnRows=get(PURCHASE_RETURNS_KEY,[])||[],knownReturnIds=new Set();
  for(const r of purchaseReturnRows){
    const pid=String(r?.productId||'');
-   const batch=batches.find(b=>String(b.id)===String(r?.batchId||''));
+   const batch=sourceIndex.batchById.get(String(r?.batchId||''));
    const matchesReturn=(pid&&ids.has(pid))||(!pid&&batch&&ids.has(String(batch.productId||'')));
    if(!matchesReturn)continue;
    if(r?.id)knownReturnIds.add(String(r.id));
@@ -827,14 +877,14 @@ function billingBatchLedger(selectedProduct){
  }
  // Older backups did not include purchaseReturns. Recover supplier returns from
  // their stock-movement records, without counting the same return twice.
- if(!purchaseReturnMovementCache)purchaseReturnMovementCache=(get('stockMovements',[])||[]).filter(m=>String(m?.type||'').toUpperCase()==='PURCHASE_RETURN');
- for(const m of purchaseReturnMovementCache){
+ const candidateMoves=[...sourceIndex.movesWithoutProduct,...indexedLedgerRows(sourceIndex,sourceIndex.movesByProduct,new Map(),ids,'')];
+ for(const m of candidateMoves){
    if(String(m?.type||'').toUpperCase()!=='PURCHASE_RETURN')continue;
    const ref=String(m?.reference||'').trim();if(ref&&knownReturnIds.has(ref))continue;
    const pid=String(m?.productId||'');if(pid&&!ids.has(pid))continue;
    const k=batchKey(m);const q=Math.abs(Number(m?.qty??m?.quantity??0));if(k&&q)returned.set(k,(returned.get(k)||0)+q);
  }
- const related=batches.filter(b=>ids.has(String(b?.productId||'')) || (nameKey&&normMedicineName(b?.productName||b?.medicineName||b?.medicine||b?.name)===nameKey));
+ const related=indexedLedgerRows(sourceIndex,sourceIndex.batchesByProduct,sourceIndex.batchesByName,ids,nameKey);
  const groups=new Map();
  for(const b of related){const k=batchKey(b);if(!k)continue;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(b)}
  const result=new Map();
