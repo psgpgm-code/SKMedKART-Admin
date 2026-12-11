@@ -711,6 +711,11 @@ function effectiveMedicineStock(p){
  const value=related.length?total:Math.max(0,Number(p?.stock||0));
  effectiveStockCache.set(pid,value);return value;
 }
+function effectiveBatchStock(p,b){
+ const ledger=p?billingBatchLedger(p):null;
+ const id=String(b?.id||'');
+ return Math.max(0,Number(ledger&&ledger.has(id)?ledger.get(id):b?.stock||0));
+}
 function findMedicineBySearch(value){
  const q=String(value||'').trim().toLowerCase(); if(!q)return null;
  const exact=products.find(p=>String(p.name||'').trim().toLowerCase()===q); if(exact)return exact;
@@ -1470,7 +1475,7 @@ window.showPurchaseReturnHistory=()=>{
   }).join(''):'<div class=\"small\">No supplier returns recorded yet.</div>';
   const modal=$('billModal'),body=$('billModalContent');
   if(modal&&body){
-    body.innerHTML='<button class=\"secondary\" style=\"float:right\" onclick=\"closeBillView()\">✕ Close</button><h3>↩️ Supplier Return History</h3><div class=\"small\" style=\"margin-bottom:10px\">Total return entries: '+rows.length+'</div>'+content;
+    body.innerHTML='<h3>↩️ Supplier Return History</h3><div class=\"small\" style=\"margin-bottom:10px\">Total return entries: '+rows.length+'</div>'+content;
     modal.classList.remove('hidden');
     return;
   }
@@ -1563,7 +1568,7 @@ window.viewPurchaseDetails=id=>{
  const returned=purchaseReturnRowsForPurchase(pu.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty??r?.quantity??0)),0);
  const qty=Math.max(0,Number(pu.qty??pu.quantity??0));
  const total=Number(pu.purchasePriceWithGst??(Number(pu.purchasePrice||0)*(1+Number(pu.purchaseGstRate||0)/100)));
- $('billModalContent').innerHTML='<button class="secondary" style="float:right" onclick="closeBillView()">✕ Close</button><h3>🧾 Purchase Details</h3><div class="totalbox"><div class="totalrow"><span>Medicine</span><b>'+esc(pu.productName||pu.medicine||product?.name||'-')+'</b></div><div class="totalrow"><span>Purchase Date</span><b>'+esc(pu.purchaseDate||pu.date||pu.createdAt||'-')+'</b></div><div class="totalrow"><span>Supplier</span><b>'+esc(pu.supplier||pu.supplierName||'-')+'</b></div><div class="totalrow"><span>Invoice</span><b>'+esc(pu.invoice||pu.invoiceNo||'-')+'</b></div><div class="totalrow"><span>Batch</span><b>'+esc(pu.batchNumber||pu.batch||batch?.batchNumber||'-')+'</b></div><div class="totalrow"><span>Expiry</span><b>'+esc(pu.expiryDate||batch?.expiryDate||'-')+'</b></div><div class="totalrow"><span>Purchase Qty</span><b>'+qty+'</b></div><div class="totalrow"><span>Returned Qty</span><b>'+returned+'</b></div><div class="totalrow"><span>Remaining from Purchase</span><b>'+Math.max(0,qty-returned)+'</b></div><div class="totalrow"><span>Purchase Price</span><b>'+money(pu.purchasePrice)+'</b></div><div class="totalrow"><span>GST</span><b>'+Number(pu.purchaseGstRate||0).toFixed(2)+'%</b></div><div class="totalrow grand"><span>Unit Cost incl. GST</span><b>'+money(total)+'</b></div><div class="totalrow"><span>Current Batch Stock</span><b>'+Number(batch?.stock||0)+'</b></div><div class="totalrow"><span>Current Product Stock</span><b>'+Number(product?.stock||0)+'</b></div></div>';
+ $('billModalContent').innerHTML='<h3>🧾 Purchase Details</h3><div class="totalbox"><div class="totalrow"><span>Medicine</span><b>'+esc(pu.productName||pu.medicine||product?.name||'-')+'</b></div><div class="totalrow"><span>Purchase Date</span><b>'+esc(pu.purchaseDate||pu.date||pu.createdAt||'-')+'</b></div><div class="totalrow"><span>Supplier</span><b>'+esc(pu.supplier||pu.supplierName||'-')+'</b></div><div class="totalrow"><span>Invoice</span><b>'+esc(pu.invoice||pu.invoiceNo||'-')+'</b></div><div class="totalrow"><span>Batch</span><b>'+esc(pu.batchNumber||pu.batch||batch?.batchNumber||'-')+'</b></div><div class="totalrow"><span>Expiry</span><b>'+esc(pu.expiryDate||batch?.expiryDate||'-')+'</b></div><div class="totalrow"><span>Purchase Qty</span><b>'+qty+'</b></div><div class="totalrow"><span>Returned Qty</span><b>'+returned+'</b></div><div class="totalrow"><span>Remaining from Purchase</span><b>'+Math.max(0,qty-returned)+'</b></div><div class="totalrow"><span>Purchase Price</span><b>'+money(pu.purchasePrice)+'</b></div><div class="totalrow"><span>GST</span><b>'+Number(pu.purchaseGstRate||0).toFixed(2)+'%</b></div><div class="totalrow grand"><span>Unit Cost incl. GST</span><b>'+money(total)+'</b></div><div class="totalrow"><span>Current Batch Stock</span><b>'+Number(batch?.stock||0)+'</b></div><div class="totalrow"><span>Current Product Stock</span><b>'+Number(product?.stock||0)+'</b></div></div>';
  $('billModal').classList.remove('hidden');
 };
 
@@ -1628,17 +1633,24 @@ function ensureExpiryReturnStyles(){
 }
 function renderBatches(){
   ensureExpiryReturnStyles();
-  const live=batches.filter(b=>Number(b?.stock||0)>0&&expiryStatus(b)!=='EXPIRED'&&t(b?.expiryDate));
+  const live=batches.filter(b=>{
+    const owner=products.find(p=>String(p.id)===String(b?.productId||''));
+    return owner&&effectiveBatchStock(owner,b)>0&&expiryStatus(b)!=='EXPIRED'&&t(b?.expiryDate);
+  });
   const lowestId=live.length?String(live.slice().sort((a,b)=>t(a.expiryDate)-t(b.expiryDate))[0].id):'';
-  const ownerById=new Map(products.map(p=>[String(p.id),p])),ledgerByName=new Map();
+  const ownerById=new Map(products.map(p=>[String(p.id),p]));
   const rows=batches.slice().sort((a,b)=>t(a.expiryDate)-t(b.expiryDate)).map(b=>{
-    const owner=ownerById.get(String(b.productId||'')),nameKey=normMedicineName(owner?.name||b.productName);if(owner&&!ledgerByName.has(nameKey))ledgerByName.set(nameKey,billingBatchLedger(owner));const ledger=ledgerByName.get(nameKey)||null;const displayStock=ledger&&ledger.has(String(b.id))?Math.max(0,Number(ledger.get(String(b.id))||0)):Math.max(0,Number(b.stock||0));
-    const st=expiryStatus(b),isNear=st==='NEAR EXPIRY'&&displayStock>0,isLowest=String(b?.id||'')===lowestId;
+    const owner=ownerById.get(String(b.productId||''));
+    if(!owner)return '';
+    const displayStock=effectiveBatchStock(owner,b);
+    // Sold-out/fully-returned batches remain in purchase history but are not active stock rows.
+    if(displayStock<=0)return '';
+    const st=expiryStatus(b),isNear=st==='NEAR EXPIRY',isLowest=String(b?.id||'')===lowestId;
     const flags=(isLowest?' <span class="expiry-lowest-badge">⚠️ LOWEST EXPIRY</span>':'')+(isNear?' <span class="expiry-blink-badge">⏳ NEAR EXPIRY</span>':'');
     const cls=isNear?' expiry-near-blink':'';
-    return '<div class="itemrow'+cls+'"><b>'+esc(b.productName||b.productId)+'</b><span class="pill '+(st==='OK'?'':'bad')+'">'+st+'</span>'+flags+'<br><span class="small">Batch '+esc(b.batchNumber)+' • Exp '+esc(b.expiryDate)+' • Stock '+displayStock+' • MRP '+money(b.mrp)+' • Sell '+money(b.sellingPrice)+'</span><br><button class="danger" style="margin-top:8px;width:auto" onclick="deleteBatch(\''+esc(b.id)+'\')">🗑️ Delete This Batch</button></div>'
+    return '<div class="itemrow'+cls+'"><b>'+esc(b.productName||owner.name||b.productId)+'</b><span class="pill '+(st==='OK'?'':'bad')+'">'+st+'</span>'+flags+'<br><span class="small">Batch '+esc(b.batchNumber)+' • Exp '+esc(b.expiryDate)+' • Stock '+displayStock+' • MRP '+money(b.mrp)+' • Sell '+money(b.sellingPrice)+'</span><br><button class="danger" style="margin-top:8px;width:auto" onclick="deleteBatch(\''+esc(b.id)+'\')">🗑️ Delete This Batch</button></div>';
   }).join('');
-  $('batchList').innerHTML=rows||'<div class="small">No batches yet. Add stock through Purchase or Opening Stock.</div>';
+  $('batchList').innerHTML=rows||'<div class="small">No active batches with remaining stock.</div>';
 }
 
 window.deleteBatch=async (id)=>{const b=batches.find(x=>x.id===id);if(!b)return alert('Batch not found.');if(!confirm('Delete batch '+(b.batchNumber||'')+' for '+(b.productName||'this medicine')+'? This cannot be undone. Current stock '+Number(b.stock||0)+' will be removed from inventory.'))return;try{if(configured){await runTransaction(db,async tx=>{const br=doc(db,'batches',id),pr=doc(db,'products',b.productId),bs=await tx.get(br),ps=await tx.get(pr);if(!bs.exists())throw Error('Batch not found.');const live=bs.data();if(ps.exists()){const next=Math.max(0,Number(ps.data().stock||0)-Number(live.stock||0));tx.update(pr,{stock:next,updatedAt:serverTimestamp()});}tx.delete(br);tx.set(doc(collection(db,'stockMovements')),{type:'BATCH_DELETE',productId:live.productId||b.productId,batchId:id,batchNumber:live.batchNumber||b.batchNumber,qty:-Number(live.stock||0),reference:'ADMIN_BATCH_DELETE',note:'Mistaken stock/batch deleted by admin',createdAt:serverTimestamp()});});}else{const qty=Number(b.stock||0),prod=products.find(x=>x.id===b.productId);batches=batches.filter(x=>x.id!==id);if(prod)prod.stock=batches.filter(x=>String(x.productId)===String(prod.id)).reduce((n,x)=>n+Math.max(0,Number(x.stock||0)),0);set('batches',batches);set('products',products);const sm=get('stockMovements',[]);sm.push({id:'DEL'+Date.now(),type:'BATCH_DELETE',productId:b.productId,batchId:id,batchNumber:b.batchNumber,qty:-qty,reference:'ADMIN_BATCH_DELETE',note:'Mistaken stock/batch deleted by admin',createdAt:new Date().toISOString()});set('stockMovements',sm);}alert('Batch deleted successfully. Product stock has been recalculated.');renderAll()}catch(e){alert('Could not delete batch: '+e.message)}};
@@ -1811,14 +1823,12 @@ function rebuildStockIndexes(){
   const byPid=new Map(), byName=new Map();
   for(const b of batches){
     const pid=String(b?.productId??''); if(pid){if(!byPid.has(pid))byPid.set(pid,[]);byPid.get(pid).push(b)}
-    const n=normMedicineName(b?.productName); if(n){if(!byName.has(n))byName.set(n,[]);byName.get(n).push(b)}
   }
   for(const p of products){
     const pid=String(p?.id??''), name=normMedicineName(p?.name), seen=new Set(), related=[];
     for(const b of (byPid.get(pid)||[])){if(!seen.has(String(b.id??''))){seen.add(String(b.id??''));related.push(b)}}
-    if(name) for(const b of (byName.get(name)||[])){if(!seen.has(String(b.id??''))){seen.add(String(b.id??''));related.push(b)}}
     stockBatchMap.set(pid,related);
-    stockExpiryMap.set(pid,related.some(b=>['EXPIRED','NEAR EXPIRY'].includes(expiryStatus(b))));
+    stockExpiryMap.set(pid,related.some(b=>effectiveBatchStock(p,b)>0&&['EXPIRED','NEAR EXPIRY'].includes(expiryStatus(b))));
     stockSearchIndex.push({p,text:([p.name,p.barcode,p.cat].join(' ')+' '+related.map(b=>[b.batchNumber,b.expiryDate].join(' ')).join(' ')).toLowerCase()});
   }
 }
@@ -1989,7 +1999,7 @@ function renderScheduleList(){
  list.querySelectorAll('[data-schedule-view]').forEach(b=>b.addEventListener('click',()=>window.viewScheduleMedicine(b.getAttribute('data-schedule-view'))));
  list.querySelectorAll('[data-schedule-id]').forEach(s=>s.addEventListener('change',()=>window.setMedicineSchedule(s.getAttribute('data-schedule-id'),s.value)));
 }
-window.viewScheduleMedicine=id=>{const p=products.find(x=>x.id===id);if(!p)return alert('Medicine not found.');const st=scheduleStats(p);const purchaseRows=st.pur.slice(0,100).map(x=>'<div class="itemrow"><b>Purchase</b> • '+esc(x.purchaseDate||x.createdAt||'-')+'<br><span class="small">Qty '+Number(x.qty||0)+' • Batch '+esc(x.batchNumber||'-')+' • Supplier '+esc(x.supplier||'-')+' • Value '+money(Number(x.qty||0)*Number(x.purchasePriceWithGst??x.purchasePrice??0))+'</span></div>').join('')||'<div class="small">No purchase records.</div>';const salesRows=st.sales.slice(0,100).map(x=>'<div class="itemrow"><b>Sale '+esc(x.bill.invoiceNumber||'-')+'</b> • '+esc(x.bill.billDate||'-')+'<br><span class="small">Customer '+esc(x.bill.customerName||'-')+' • Qty '+Number(x.item.qty||x.item.quantity||0)+' • Value '+money(Number(x.item.qty||x.item.quantity||0)*Number(x.item.price||0))+'</span></div>').join('')||'<div class="small">No sales records.</div>';$('billModalContent').innerHTML='<button class="secondary" style="float:right" onclick="closeBillView()">✕ Close</button><h3>💊 '+esc(p.name)+'</h3><p><span class="pill">Schedule '+esc(scheduleValue(p)||'-')+'</span></p><div class="totalbox"><div class="totalrow"><span>Total Purchase Qty</span><b>'+st.purchaseQty+'</b></div><div class="totalrow"><span>Total Purchase Value</span><b>'+money(st.purchaseValue)+'</b></div><div class="totalrow"><span>Total Sales Qty</span><b>'+st.salesQty+'</b></div><div class="totalrow"><span>Total Sales Value</span><b>'+money(st.salesValue)+'</b></div><div class="totalrow grand"><span>Current Stock</span><span>'+Number(p.stock||0)+'</span></div></div><h4>Purchase History</h4>'+purchaseRows+'<h4>Sales History</h4>'+salesRows;$('billModal').classList.remove('hidden')};
+window.viewScheduleMedicine=id=>{const p=products.find(x=>x.id===id);if(!p)return alert('Medicine not found.');const st=scheduleStats(p);const purchaseRows=st.pur.slice(0,100).map(x=>'<div class="itemrow"><b>Purchase</b> • '+esc(x.purchaseDate||x.createdAt||'-')+'<br><span class="small">Qty '+Number(x.qty||0)+' • Batch '+esc(x.batchNumber||'-')+' • Supplier '+esc(x.supplier||'-')+' • Value '+money(Number(x.qty||0)*Number(x.purchasePriceWithGst??x.purchasePrice??0))+'</span></div>').join('')||'<div class="small">No purchase records.</div>';const salesRows=st.sales.slice(0,100).map(x=>'<div class="itemrow"><b>Sale '+esc(x.bill.invoiceNumber||'-')+'</b> • '+esc(x.bill.billDate||'-')+'<br><span class="small">Customer '+esc(x.bill.customerName||'-')+' • Qty '+Number(x.item.qty||x.item.quantity||0)+' • Value '+money(Number(x.item.qty||x.item.quantity||0)*Number(x.item.price||0))+'</span></div>').join('')||'<div class="small">No sales records.</div>';$('billModalContent').innerHTML='<h3>💊 '+esc(p.name)+'</h3><p><span class="pill">Schedule '+esc(scheduleValue(p)||'-')+'</span></p><div class="totalbox"><div class="totalrow"><span>Total Purchase Qty</span><b>'+st.purchaseQty+'</b></div><div class="totalrow"><span>Total Purchase Value</span><b>'+money(st.purchaseValue)+'</b></div><div class="totalrow"><span>Total Sales Qty</span><b>'+st.salesQty+'</b></div><div class="totalrow"><span>Total Sales Value</span><b>'+money(st.salesValue)+'</b></div><div class="totalrow grand"><span>Current Stock</span><span>'+Number(p.stock||0)+'</span></div></div><h4>Purchase History</h4>'+purchaseRows+'<h4>Sales History</h4>'+salesRows;$('billModal').classList.remove('hidden')};
 function reminderDateOf(r){return r.nextDate||r.reminderDate||'';}
 function reminderStatus(r){const ds=reminderDateOf(r);if(!ds)return 'No date';const due=new Date(ds+'T00:00:00');const now=new Date();now.setHours(0,0,0,0);const diff=Math.round((due-now)/86400000);if(diff<0)return 'Overdue '+Math.abs(diff)+' day(s)';if(diff===0)return 'Due today';if(diff===1)return 'Due tomorrow';return 'Due in '+diff+' days';}
 window.saveReminder=async()=>{const customerName=$('rCustomer').value.trim(),mobile=$('rMobile').value.trim(),medicine=$('rMedicine').value.trim(),reminderDate=$('rDate').value,repeatDays=Math.max(1,Number($('rRepeatDays')?.value)||30),mode=$('rMode')?.value||'Monthly Medicine',note=$('rNote')?.value.trim()||'';if(!customerName||!mobile||!medicine||!reminderDate)return alert('Complete customer, mobile, medicine and reminder date.');const r={customerName,mobile,medicine,reminderDate,nextDate:reminderDate,repeatDays,mode,note,status:'Pending'};try{if(configured)await addDoc(collection(db,'reminders'),{...r,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});else{r.id='R'+Date.now();r.createdAt=new Date().toISOString();reminders.push(r);persistReminders(reminders)}['rCustomer','rMobile','rMedicine','rDate','rNote'].forEach(id=>{$(id).value=''});if($('rRepeatDays'))$('rRepeatDays').value=30;alert('Customer reminder saved.');renderAll()}catch(e){alert(e.message)}};
