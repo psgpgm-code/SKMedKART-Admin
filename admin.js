@@ -96,7 +96,7 @@ async function ensureFirebase(){
 
 
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>'"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[m]));
-const LARGE_KEYS=new Set(['bills','purchases','stockMovements']);
+const LARGE_KEYS=new Set(['products','batches','bills','purchases','stockMovements']);
 const LARGE_DB='SKMedKART_PharmacyData_V2';
 let largeDBPromise=null,largeReady=false;const largeCache=Object.create(null);
 function openLargeDB(){if(largeDBPromise)return largeDBPromise;largeDBPromise=new Promise((resolve,reject)=>{try{const r=indexedDB.open(LARGE_DB,1);r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains('collections'))db.createObjectStore('collections',{keyPath:'key'})};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error||Error('IndexedDB open failed'))}catch(e){reject(e)}});return largeDBPromise}
@@ -149,7 +149,7 @@ async function migrateLegacyV1IntoV2(){
 
 async function recoverBillsIfEmpty(){if(Array.isArray(largeCache.bills)&&largeCache.bills.length)return;try{const data=await decodeVerifiedSnapshot();const snap=data?.collections?.bills;if(Array.isArray(snap)&&snap.length){largeCache.bills=mergeLarge([],snap);await writeLarge('bills',largeCache.bills)}}catch(e){console.warn('Bill recovery skipped',e)}}
 const get=(k,d)=>{if(LARGE_KEYS.has(k)&&largeReady)return Array.isArray(largeCache[k])?largeCache[k]:d;try{return JSON.parse(localStorage.getItem(K+k)||JSON.stringify(d))}catch{return d}};
-const set=(k,v)=>{if(LARGE_KEYS.has(k)){largeCache[k]=Array.isArray(v)?v:v;writeLarge(k,largeCache[k]).catch(e=>console.error('Storage write failed for '+k,e));return}localStorage.setItem(K+k,JSON.stringify(v));if(k==='products'||k==='batches')scheduleCatalogPublish()};
+const set=(k,v)=>{if(LARGE_KEYS.has(k)){largeCache[k]=Array.isArray(v)?v:v;writeLarge(k,largeCache[k]).catch(e=>console.error('Storage write failed for '+k,e));if(k==='products'||k==='batches')scheduleCatalogPublish();return}localStorage.setItem(K+k,JSON.stringify(v))};
 const REMINDER_DURABLE_KEY='skm_customer_reminders_durable_v2';
 function persistReminders(rows){
   const safe=Array.isArray(rows)?rows:[];
@@ -438,7 +438,11 @@ function repairLocalStockConsistency(){
 // Rebuild only batches that have an unambiguous productId + batchNumber purchase history.
 // Unlinked/manual batches are deliberately left untouched.
 function recoverZeroedPurchaseBatchStock(){
-  if(configured || localStorage.getItem('skm_stockfix_recovered_zero_batches_v1')==='yes')return false;
+  // Safe, idempotent recovery: do not use a permanent one-time flag. The previous
+  // build could set that flag before all collections were loaded, leaving stock at 0.
+  // Re-evaluate on every offline load, but only repair a uniquely-linked zero batch
+  // when purchase/sales/return history proves a positive balance.
+  if(configured)return false;
   const norm=v=>String(v??'').trim().toLowerCase().replace(/\s+/g,' ');
   const key=(pid,bn)=>String(pid||'')+'__'+norm(bn);
   const purchaseByKey=new Map(),purchaseById=new Map();
@@ -491,7 +495,11 @@ function recoverZeroedPurchaseBatchStock(){
     for(const product of products){const pid=String(product?.id||'');if(pid&&stockByProduct.has(pid))product.stock=stockByProduct.get(pid);}
     set('batches',batches);set('products',products);
   }
-  localStorage.setItem('skm_stockfix_recovered_zero_batches_v1','yes');
+  // Keep product master stock aligned with the batch totals for products whose
+  // batch rows are present. This also repairs product.stock when batches were
+  // recovered in the immediately preceding recovery pass.
+  for(const product of products){const pid=String(product?.id||'');if(!pid)continue;if(batches.some(b=>String(b?.productId||'')===pid)){const total=batches.filter(b=>String(b?.productId||'')===pid).reduce((n,b)=>n+Math.max(0,Number(b?.stock||0)),0);if(Number(product.stock||0)!==total){product.stock=total;changed=true;}}}
+  if(changed){set('batches',batches);set('products',products)}
   return changed;
 }
 /* legacy reconciliation retained below for reference/explicit future migration.
@@ -528,6 +536,25 @@ const VERIFIED_SNAPSHOT_B64='H4sIACToq2oC/9S93Y7jypYmdj9PQQhon+6ZSu74j+DcVVXuv1O
 function decodeVerifiedSnapshot(){
   const bin=atob(VERIFIED_SNAPSHOT_B64),bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text().then(JSON.parse);
+}
+async function recoverBatchCollectionIfMissing(){
+  // A previous build kept products/batches in localStorage. If its quota write failed,
+  // the entire batch collection can appear empty even though purchases and bills remain.
+  // Restore ONLY the verified baseline batch rows in that specific case; never replace
+  // a non-empty current batch collection or overwrite current purchases/bills.
+  if(configured || (Array.isArray(batches)&&batches.length) || !(Array.isArray(purchases)&&purchases.length))return false;
+  const data=await decodeVerifiedSnapshot();
+  const baseline=Array.isArray(data?.collections?.batches)?data.collections.batches:[];
+  if(!baseline.length)return false;
+  const currentProducts=Array.isArray(products)?products:[];
+  const productMap=new Map(currentProducts.map(x=>[String(x?.id||''),x]).filter(x=>x[0]));
+  for(const bp of (data?.collections?.products||[])){
+    const id=String(bp?.id||'');if(id&&!productMap.has(id)){productMap.set(id,bp)}
+  }
+  products=[...productMap.values()];
+  batches=baseline.map(x=>({...x}));
+  set('products',products);set('batches',batches);
+  return true;
 }
 async function migrateVerifiedSnapshotOnce(){
   if(configured||localStorage.getItem('skm_verified_snapshot_migrated_v2')==='yes')return false;
@@ -616,7 +643,11 @@ async function recoverMissingPurchaseBatchesNonDestructive(){
     });
     existing.set(key,pid+'__'+String(row.batchNumber).trim());changed=true;
   }
-  if(changed)set('batches',batches);
+  if(changed){
+    const affected=new Set(batches.filter(b=>b?.recoveredNonDestructive).map(b=>String(b.productId||'')));
+    for(const pid of affected){const product=products.find(p=>String(p?.id||'')===pid);if(product)product.stock=batches.filter(b=>String(b?.productId||'')===pid).reduce((n,b)=>n+Math.max(0,Number(b?.stock||0)),0)}
+    set('batches',batches);set('products',products);
+  }
   return changed;
 }
 
@@ -628,6 +659,7 @@ async function loadAll(force=false){
  if(!configured){
    try{await migrateVerifiedSnapshotOnce()}catch(e){console.error('Verified snapshot migration failed:',e)}
    products=get('products',[]);currentOrders=get('orders',[]);purchases=get('purchases',[]);restoreMissingPurchaseSuppliersFromKnownBackup();batches=get('batches',[]);bills=get('bills',[]);customers=get('customers',[]);reminders=loadLocalReminders();suppliers=get('suppliers',[]);
+   try{await recoverBatchCollectionIfMissing()}catch(e){console.warn('Verified batch collection recovery skipped:',e)}
    try{await recoverMissingPurchaseBatchesNonDestructive()}catch(e){console.warn('Non-destructive batch recovery skipped:',e)}
    try{recoverZeroedPurchaseBatchStock()}catch(e){console.warn('Zeroed batch stock recovery skipped:',e)}
    renderAll();return
