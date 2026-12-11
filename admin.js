@@ -55,16 +55,25 @@ let scheduleFilter='H';
 let editingPurchaseId='';
 let effectiveStockCache=new Map();
 function rebuildEffectiveStockCache(){
+  const nameIds=new Map();
+  for(const p of products){
+    const n=normMedicineName(p.name);
+    if(n){if(!nameIds.has(n))nameIds.set(n,new Set());nameIds.get(n).add(String(p.id));}
+  }
   const totals=new Map();
   for(const b of batches){
-    if(!b||expiryStatus(b)==='EXPIRED')continue;
+    if(Number(b.stock||0)<=0||expiryStatus(b)==='EXPIRED')continue;
+    const n=normMedicineName(b.productName);
+    if(n){totals.set(n,(totals.get(n)||0)+Math.max(0,Number(b.stock||0)));continue;}
     const pid=String(b.productId??'');
-    if(!pid)continue;
-    totals.set(pid,(totals.get(pid)||0)+Math.max(0,Number(b.stock||0)));
+    for(const [name,ids] of nameIds){if(ids.has(pid)){totals.set(name,(totals.get(name)||0)+Math.max(0,Number(b.stock||0)));break;}}
   }
-  for(const p of products){
-    const id=String(p?.id??'');
-    if(id&&!totals.has(id))totals.set(id,Math.max(0,Number(p?.stock||0)));
+  for(const [n,ids] of nameIds){
+    if(!totals.has(n)){
+      let total=0;
+      for(const p of products)if(normMedicineName(p.name)===n)total+=Math.max(0,Number(p.stock||0));
+      totals.set(n,total);
+    }
   }
   effectiveStockCache=totals;
 }
@@ -96,13 +105,12 @@ async function ensureFirebase(){
 
 
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>'"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[m]));
-const LARGE_KEYS=new Set(['products','batches','bills','purchases','stockMovements']);
+const LARGE_KEYS=new Set(['bills','purchases','stockMovements']);
 const LARGE_DB='SKMedKART_PharmacyData_V2';
 let largeDBPromise=null,largeReady=false;const largeCache=Object.create(null);
 function openLargeDB(){if(largeDBPromise)return largeDBPromise;largeDBPromise=new Promise((resolve,reject)=>{try{const r=indexedDB.open(LARGE_DB,1);r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains('collections'))db.createObjectStore('collections',{keyPath:'key'})};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error||Error('IndexedDB open failed'))}catch(e){reject(e)}});return largeDBPromise}
 function readLarge(k){return openLargeDB().then(db=>new Promise((res,rej)=>{const q=db.transaction('collections','readonly').objectStore('collections').get(k);q.onsuccess=()=>res(Array.isArray(q.result?.value)?q.result.value:null);q.onerror=()=>rej(q.error||Error('IndexedDB read failed'))}))}
 function writeLarge(k,v){return openLargeDB().then(db=>new Promise((res,rej)=>{const tx=db.transaction('collections','readwrite');tx.objectStore('collections').put({key:k,value:Array.isArray(v)?v:[],savedAt:Date.now()});tx.oncomplete=()=>res(true);tx.onerror=()=>rej(tx.error||Error('IndexedDB write failed'));tx.onabort=()=>rej(tx.error||Error('IndexedDB write aborted'))}))}
-function writeLargeMany(entries){return openLargeDB().then(db=>new Promise((res,rej)=>{const tx=db.transaction('collections','readwrite'),store=tx.objectStore('collections'),savedAt=Date.now();for(const [key,value] of Object.entries(entries||{}))store.put({key,value:Array.isArray(value)?value:[],savedAt});tx.oncomplete=()=>res(true);tx.onerror=()=>rej(tx.error||Error('IndexedDB multi-write failed'));tx.onabort=()=>rej(tx.error||Error('IndexedDB multi-write aborted'))}))}
 function mergeLarge(a,b){const m=new Map();for(const x of (Array.isArray(a)?a:[])){const id=String(x?.id||x?.invoiceNumber||'');m.set(id||('anonA'+m.size),x)}for(const x of (Array.isArray(b)?b:[])){const id=String(x?.id||x?.invoiceNumber||'');m.set(id||('anonB'+m.size),x)}return [...m.values()]}
 async function initLargeStorage(){if(largeReady)return;await openLargeDB();for(const k of LARGE_KEYS){let disk=null,local=null,pending=[];try{disk=await readLarge(k)}catch(e){console.warn(k+' IndexedDB read failed',e)}try{const raw=localStorage.getItem(K+k);if(raw)local=JSON.parse(raw)||[]}catch(e){console.warn(k+' local read failed',e)}if(k==='bills'&&!configured){try{const raw=localStorage.getItem(PENDING_BILLS_KEY);if(raw)pending=JSON.parse(raw)||[]}catch(e){console.warn('pending bills recovery read failed',e)}}let merged=mergeLarge(disk||[],local||[]);if(k==='bills'&&pending.length)merged=mergeLarge(merged,pending);largeCache[k]=merged;if((local||[]).length||pending.length){try{await writeLarge(k,merged);if((local||[]).length)localStorage.removeItem(K+k);if(pending.length)localStorage.removeItem(PENDING_BILLS_KEY)}catch(e){console.warn(k+' migration failed; keeping local copy',e)}}else if(!disk)try{await writeLarge(k,merged)}catch(e){console.warn(k+' IndexedDB init failed',e)}}largeReady=true}
 const LEGACY_LARGE_DB='SKMedKART_PharmacyData_V1';
@@ -149,7 +157,7 @@ async function migrateLegacyV1IntoV2(){
 
 async function recoverBillsIfEmpty(){if(Array.isArray(largeCache.bills)&&largeCache.bills.length)return;try{const data=await decodeVerifiedSnapshot();const snap=data?.collections?.bills;if(Array.isArray(snap)&&snap.length){largeCache.bills=mergeLarge([],snap);await writeLarge('bills',largeCache.bills)}}catch(e){console.warn('Bill recovery skipped',e)}}
 const get=(k,d)=>{if(LARGE_KEYS.has(k)&&largeReady)return Array.isArray(largeCache[k])?largeCache[k]:d;try{return JSON.parse(localStorage.getItem(K+k)||JSON.stringify(d))}catch{return d}};
-const set=(k,v)=>{if(LARGE_KEYS.has(k)){largeCache[k]=Array.isArray(v)?v:v;writeLarge(k,largeCache[k]).catch(e=>console.error('Storage write failed for '+k,e));if(k==='products'||k==='batches')scheduleCatalogPublish();return}localStorage.setItem(K+k,JSON.stringify(v))};
+const set=(k,v)=>{if(LARGE_KEYS.has(k)){largeCache[k]=Array.isArray(v)?v:v;writeLarge(k,largeCache[k]).catch(e=>console.error('Storage write failed for '+k,e));return}localStorage.setItem(K+k,JSON.stringify(v));if(k==='products'||k==='batches')scheduleCatalogPublish()};
 const REMINDER_DURABLE_KEY='skm_customer_reminders_durable_v2';
 function persistReminders(rows){
   const safe=Array.isArray(rows)?rows:[];
@@ -433,75 +441,6 @@ function repairLocalStockConsistency(){
   // recomputed from incomplete purchase/sales links. Preserve stored stock exactly.
   return false;
 }
-
-// One-time recovery for stock zeroed by the previous ledger-to-batch assignment.
-// Rebuild only batches that have an unambiguous productId + batchNumber purchase history.
-// Unlinked/manual batches are deliberately left untouched.
-function recoverZeroedPurchaseBatchStock(){
-  // Safe, idempotent recovery: do not use a permanent one-time flag. The previous
-  // build could set that flag before all collections were loaded, leaving stock at 0.
-  // Re-evaluate on every offline load, but only repair a uniquely-linked zero batch
-  // when purchase/sales/return history proves a positive balance.
-  if(configured)return false;
-  const norm=v=>String(v??'').trim().toLowerCase().replace(/\s+/g,' ');
-  const key=(pid,bn)=>String(pid||'')+'__'+norm(bn);
-  const purchaseByKey=new Map(),purchaseById=new Map();
-  for(const pu of (purchases||[])){
-    const id=String(pu?.id||''); if(id&&purchaseById.has(id))continue;
-    if(id)purchaseById.set(id,pu);
-    const pid=String(pu?.productId||pu?.productID||''); const bn=pu?.batchNumber||pu?.batch;
-    const qty=Math.max(0,Number(pu?.qty??pu?.quantity??0)); if(!pid||!norm(bn)||!qty)continue;
-    const k=key(pid,bn); if(!purchaseByKey.has(k))purchaseByKey.set(k,{qty:0,ids:new Set(),purchaseIds:[]});
-    const row=purchaseByKey.get(k); if(id&&row.ids.has(id))continue; if(id)row.ids.add(id); row.qty+=qty; row.purchaseIds.push(id);
-  }
-  if(!purchaseByKey.size)return false;
-  const billSeen=new Set(),salesByKey=new Map();
-  for(const bill of (bills||[])){
-    const bid=String(bill?.id||bill?.invoiceNumber||''); if(bid&&billSeen.has(bid))continue; if(bid)billSeen.add(bid);
-    if(bill?.returned)continue;
-    for(const it of (Array.isArray(bill?.items)?bill.items:[])){
-      const pid=String(it?.productId||''); const bn=it?.batchNumber||it?.batch; const q=Math.max(0,Number(it?.qty??it?.quantity??0));
-      let k=pid&&norm(bn)?key(pid,bn):'';
-      if(!k&&it?.batchId){const b=batches.find(x=>String(x?.id||'')===String(it.batchId));if(b)k=key(b.productId,b.batchNumber||b.batch)}
-      if(!k||!purchaseByKey.has(k)||!q)continue;
-      salesByKey.set(k,(salesByKey.get(k)||0)+q);
-    }
-  }
-  const returnByKey=new Map(),returnRows=get('purchaseReturns',[]);
-  if(Array.isArray(returnRows)&&returnRows.length){
-    for(const r of returnRows){const pu=purchaseById.get(String(r?.purchaseId||''));if(!pu)continue;const k=key(pu.productId,pu.batchNumber||pu.batch);returnByKey.set(k,(returnByKey.get(k)||0)+Math.max(0,Number(r?.qty??r?.quantity??0)))}
-  }else{
-    for(const m of (get('stockMovements',[])||[]))if(String(m?.type||'').toUpperCase()==='PURCHASE_RETURN'){
-      let k=String(m?.productId||'')&&norm(m?.batchNumber||m?.batch)?key(m.productId,m.batchNumber||m.batch):'';
-      if(!k&&m?.batchId){const b=batches.find(x=>String(x?.id||'')===String(m.batchId));if(b)k=key(b.productId,b.batchNumber||b.batch)}
-      if(k&&purchaseByKey.has(k))returnByKey.set(k,(returnByKey.get(k)||0)+Math.max(0,Math.abs(Number(m?.qty||0))));
-    }
-  }
-  const batchKeyCounts=new Map();
-  for(const b of batches){const k=key(b?.productId,b?.batchNumber||b?.batch);batchKeyCounts.set(k,(batchKeyCounts.get(k)||0)+1)}
-  let changed=false; const stockByProduct=new Map();
-  for(const b of batches){
-    const k=key(b?.productId,b?.batchNumber||b?.batch),purchase=purchaseByKey.get(k);
-    if(purchase&&batchKeyCounts.get(k)===1){
-      const opening=(b?.openingStockSource==='MANUAL'||b?.openingStockSource==='OPENING_STOCK')?Math.max(0,Number(b?.openingStock||0)):0;
-      const expected=Math.max(0,opening+purchase.qty-(salesByKey.get(k)||0)-(returnByKey.get(k)||0));
-      // The regression zeroed batches despite a positive, fully linked ledger.
-      // Recover zero balances only; do not overwrite non-zero/manual adjustments.
-      if(Number(b.stock||0)===0&&expected>0){b.stock=expected;changed=true;}
-    }
-    const pid=String(b?.productId||''); if(pid)stockByProduct.set(pid,(stockByProduct.get(pid)||0)+Math.max(0,Number(b?.stock||0)));
-  }
-  if(changed){
-    for(const product of products){const pid=String(product?.id||'');if(pid&&stockByProduct.has(pid))product.stock=stockByProduct.get(pid);}
-    set('batches',batches);set('products',products);
-  }
-  // Keep product master stock aligned with the batch totals for products whose
-  // batch rows are present. This also repairs product.stock when batches were
-  // recovered in the immediately preceding recovery pass.
-  for(const product of products){const pid=String(product?.id||'');if(!pid)continue;if(batches.some(b=>String(b?.productId||'')===pid)){const total=batches.filter(b=>String(b?.productId||'')===pid).reduce((n,b)=>n+Math.max(0,Number(b?.stock||0)),0);if(Number(product.stock||0)!==total){product.stock=total;changed=true;}}}
-  if(changed){set('batches',batches);set('products',products)}
-  return changed;
-}
 /* legacy reconciliation retained below for reference/explicit future migration.
   // V5.9.74 CANONICAL PURCHASE -> SALES -> REMAINING LEDGER
   const sm=Array.isArray(get('stockMovements',[]))?get('stockMovements',[]):[];
@@ -536,25 +475,6 @@ const VERIFIED_SNAPSHOT_B64='H4sIACToq2oC/9S93Y7jypYmdj9PQQhon+6ZSu74j+DcVVXuv1O
 function decodeVerifiedSnapshot(){
   const bin=atob(VERIFIED_SNAPSHOT_B64),bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text().then(JSON.parse);
-}
-async function recoverBatchCollectionIfMissing(){
-  // A previous build kept products/batches in localStorage. If its quota write failed,
-  // the entire batch collection can appear empty even though purchases and bills remain.
-  // Restore ONLY the verified baseline batch rows in that specific case; never replace
-  // a non-empty current batch collection or overwrite current purchases/bills.
-  if(configured || (Array.isArray(batches)&&batches.length) || !(Array.isArray(purchases)&&purchases.length))return false;
-  const data=await decodeVerifiedSnapshot();
-  const baseline=Array.isArray(data?.collections?.batches)?data.collections.batches:[];
-  if(!baseline.length)return false;
-  const currentProducts=Array.isArray(products)?products:[];
-  const productMap=new Map(currentProducts.map(x=>[String(x?.id||''),x]).filter(x=>x[0]));
-  for(const bp of (data?.collections?.products||[])){
-    const id=String(bp?.id||'');if(id&&!productMap.has(id)){productMap.set(id,bp)}
-  }
-  products=[...productMap.values()];
-  batches=baseline.map(x=>({...x}));
-  set('products',products);set('batches',batches);
-  return true;
 }
 async function migrateVerifiedSnapshotOnce(){
   if(configured||localStorage.getItem('skm_verified_snapshot_migrated_v2')==='yes')return false;
@@ -643,11 +563,7 @@ async function recoverMissingPurchaseBatchesNonDestructive(){
     });
     existing.set(key,pid+'__'+String(row.batchNumber).trim());changed=true;
   }
-  if(changed){
-    const affected=new Set(batches.filter(b=>b?.recoveredNonDestructive).map(b=>String(b.productId||'')));
-    for(const pid of affected){const product=products.find(p=>String(p?.id||'')===pid);if(product)product.stock=batches.filter(b=>String(b?.productId||'')===pid).reduce((n,b)=>n+Math.max(0,Number(b?.stock||0)),0)}
-    set('batches',batches);set('products',products);
-  }
+  if(changed)set('batches',batches);
   return changed;
 }
 
@@ -659,9 +575,7 @@ async function loadAll(force=false){
  if(!configured){
    try{await migrateVerifiedSnapshotOnce()}catch(e){console.error('Verified snapshot migration failed:',e)}
    products=get('products',[]);currentOrders=get('orders',[]);purchases=get('purchases',[]);restoreMissingPurchaseSuppliersFromKnownBackup();batches=get('batches',[]);bills=get('bills',[]);customers=get('customers',[]);reminders=loadLocalReminders();suppliers=get('suppliers',[]);
-   try{await recoverBatchCollectionIfMissing()}catch(e){console.warn('Verified batch collection recovery skipped:',e)}
    try{await recoverMissingPurchaseBatchesNonDestructive()}catch(e){console.warn('Non-destructive batch recovery skipped:',e)}
-   try{recoverZeroedPurchaseBatchStock()}catch(e){console.warn('Zeroed batch stock recovery skipped:',e)}
    renderAll();return
  }
  if(liveStarted&&!force){renderAll();schedulePendingBillSync();return}
@@ -820,7 +734,14 @@ function showMedicineSuggestions(inputId,boxId,onPick){
    const list=medicineMatches(input.value);
    if(!list.length){box.innerHTML='<div class="medicineOption"><small>No medicine found</small></div>';box.classList.add('show');return}
    box.innerHTML=list.map(p=>{
-     const available=effectiveMedicineStock(p);
+     // Billing suggestion stock must belong to this exact product record.
+     // Name-based batch matching pulls orphan/duplicate medicine batches into
+     // the result and can show 9 while the selected product actually has 7.
+     const related=batches.filter(b=>String(b.productId||'')===String(p.id));
+     const ledger=billingBatchLedger(p);
+     const available=ledger
+       ? related.filter(b=>expiryStatus(b)!=='EXPIRED').reduce((sum,b)=>sum+Math.max(0,Number(ledger.get(String(b.id))||0)),0)
+       : related.length?related.filter(b=>Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').reduce((sum,b)=>sum+Number(b.stock||0),0):Math.max(0,Number(p.stock||0));
      return '<div class="medicineOption" data-id="'+esc(p.id)+'"><b>'+esc(p.name)+'</b><small>Available stock: '+available+'</small></div>'
    }).join('');
    box.querySelectorAll('.medicineOption[data-id]').forEach(el=>el.addEventListener('pointerdown',e=>{
@@ -855,19 +776,12 @@ showMedicineSuggestions('puProductSearch','puMedicineSuggest',pickPurchaseMedici
 showMedicineSuggestions('mcSearch','mcSuggest',p=>{if(p){$('mcSearch').value=p.name;window.checkMedicineAvailability()}});
 $('mcSearch')?.addEventListener('input',()=>{if($('mcSearch').value.trim())window.checkMedicineAvailability();else if($('mcResult'))$('mcResult').innerHTML='<div class="small">Search any medicine to check availability.</div>'});
 function billingBatchLedger(selectedProduct){
- // Build one medicine-level ledger for duplicate master rows, but allocate each
- // remaining quantity to a single real batch row. This prevents stale duplicate
- // batch documents from being added on top of the ledger balance.
+ // Keep the ledger strictly scoped to the selected Product ID. Matching by
+ // medicine name merges unrelated/duplicate product records and inflates stock.
  if(!selectedProduct)return null;
- const nameKey=normMedicineName(selectedProduct.name);
- const ids=new Set(products.filter(p=>nameKey&&normMedicineName(p.name)===nameKey).map(p=>String(p.id||'')));
- if(selectedProduct.id)ids.add(String(selectedProduct.id));
- const itemMatches=x=>{
-   const pid=String(x?.productId||x?.productID||'');
-   if(pid&&ids.has(pid))return true;
-   const nm=normMedicineName(x?.productName||x?.name||x?.medicine);
-   return !!nameKey&&nm===nameKey;
- };
+ const selectedId=String(selectedProduct.id||'');
+ if(!selectedId)return null;
+ const itemMatches=x=>String(x?.productId||x?.productID||'')===selectedId;
  const batchKey=x=>{
    let bn=normMedicineName(x?.batchNumber||x?.batch);
    if(!bn&&x?.batchId){const b=batches.find(z=>String(z.id)===String(x.batchId));bn=normMedicineName(b?.batchNumber||b?.batch)}
@@ -894,23 +808,21 @@ function billingBatchLedger(selectedProduct){
  for(const r of (get(PURCHASE_RETURNS_KEY,[])||[])){
    const pid=String(r?.productId||'');
    const batch=batches.find(b=>String(b.id)===String(r?.batchId||''));
-   const matchesReturn=(pid&&ids.has(pid))||(!pid&&batch&&ids.has(String(batch.productId||'')));
+   const matchesReturn=pid===selectedId||(!pid&&batch&&String(batch.productId||'')===selectedId);
    if(!matchesReturn)continue;
    const k=batchKey(r)||batchKey(batch||{}),q=Math.max(0,Number(r?.qty??r?.quantity??0));if(k&&q)returned.set(k,(returned.get(k)||0)+q);
  }
  if(!purchased.size)return null;
- const related=batches.filter(b=>ids.has(String(b?.productId||'')) || (nameKey&&normMedicineName(b?.productName||b?.medicineName||b?.medicine||b?.name)===nameKey));
+ const related=batches.filter(b=>String(b?.productId||'')===selectedId);
  const groups=new Map();
  for(const b of related){const k=batchKey(b);if(!k)continue;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(b)}
  const result=new Map();
  for(const [k,group] of groups){
    const purchaseIds=purchaseBatchIds.get(k)||new Set();
-   let canonical=group.find(b=>purchaseIds.has(String(b.id)))||group.find(b=>String(b.productId||'')===String(selectedProduct.id))||group[0];
+   const canonical=group.find(b=>purchaseIds.has(String(b.id)))||group[0];
    const opening=group.reduce((n,b)=>n+((b?.openingStockSource==='MANUAL'||b?.openingStockSource==='OPENING_STOCK')?Math.max(0,Number(b?.openingStock||0)):0),0);
    const hasPurchase=purchased.has(k);
    const available=hasPurchase?Math.max(0,Number(purchased.get(k)||0)-Number(sold.get(k)||0)-Number(returned.get(k)||0)+opening):opening;
-   // If no purchase ledger exists for a manually-created opening batch, retain its
-   // explicitly recorded stock. Do not trust duplicate imported batch quantities.
    if(!hasPurchase&&opening<=0){for(const b of group)result.set(String(b.id),0);continue}
    for(const b of group)result.set(String(b.id),b===canonical?available:0);
  }
@@ -920,9 +832,10 @@ window.updateBatchOptions=()=>{
  const pid=String($('bMedicine').value||'');
  const selected=products.find(p=>String(p.id)===pid);
  if(!selected){$('bBatch').innerHTML='<option value="">Select batch</option>';return}
- const related=batches.filter(b=>String(b.productId||'')===pid);
- const bs=related.filter(b=>Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
- $('bBatch').innerHTML='<option value="">Select batch</option>'+bs.map(b=>'<option value="'+esc(b.id)+'">'+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+Math.max(0,Number(b.stock||0))+'</option>').join('');
+ const ledger=billingBatchLedger(selected);
+ const related=batches.filter(b=>String(b.productId||'')===pid || (ledger&&ledger.has(String(b.id))));
+ const bs=related.filter(b=>(ledger?Number(ledger.get(String(b.id))||0):Number(b.stock||0))>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
+ $('bBatch').innerHTML='<option value="">Select batch</option>'+bs.map(b=>'<option value="'+esc(b.id)+'">'+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+(ledger?Number(ledger.get(String(b.id))||0):Number(b.stock||0))+'</option>').join('');
 };
 $('bBatch').addEventListener('change',()=>{const b=batches.find(x=>x.id===$('bBatch').value);if(b)$('bPrice').value=Number(b.sellingPrice||products.find(p=>String(p.id)===String(b.productId))?.price||0)});
 window.addBillItem=()=>{
@@ -934,7 +847,7 @@ window.addBillItem=()=>{
  if(!p||!b)return alert('Select medicine and batch.');
  if(expiryStatus(b)==='EXPIRED')return alert('Expired batch cannot be billed.');
  const already=billCart.filter(x=>String(x.batchId)===String(bid)).reduce((sum,x)=>sum+Number(x.qty||0),0);
- const available=Math.max(0,Number(b.stock||0));
+ const ledger=billingBatchLedger(p),available=ledger&&ledger.has(String(bid))?Number(ledger.get(String(bid))||0):Number(b.stock||0);
  if(available<already+qty)return alert('Insufficient batch stock. Available: '+available);
  billCart.push({productId:pid,name:p.name,batchId:b.id,batchNumber:b.batchNumber,expiryDate:b.expiryDate,manufacturer:b.manufacturer||b.manufacturerDetails||p.manufacturer||p.manufacturerDetails||'',qty,price});renderBilling()
 };
@@ -1014,29 +927,41 @@ window.saveBill=async()=>{
  bill.stockAlreadyReserved=stockAlreadyReserved;
  if(saveBtn){saveBtn.dataset.saving='1';saveBtn.disabled=true;saveBtn.setAttribute('aria-busy','true');saveBtn.textContent='⏳ Saving Bill...';}
  try{
-  // Batch stock is the live on-device inventory balance. Historical ledger
-  // reconstruction is intentionally not run during billing/search: legacy
-  // imports may have missing links and can overstate stock.
+  // Validate against ledger-derived batch stock when it reconciles exactly to
+  // the product's current stock. This prevents stale/duplicated batch rows from
+  // inflating the quantity offered in Billing.
+  const ledgerValidatedPids=new Set();
   for(const it of items){
    const b=batches.find(x=>String(x.id)===String(it.batchId)),p=products.find(x=>String(x.id)===String(it.productId));
    if(!b||!p)throw Error('Selected medicine/batch is no longer available. Refresh and add it again.');
    if(expiryStatus(b)==='EXPIRED')throw Error('Expired batch cannot be billed: '+(b.batchNumber||it.batchNumber||it.name));
    if(!stockAlreadyReserved){
+    const ledger=billingBatchLedger(p),available=ledger&&ledger.has(String(b.id))?Number(ledger.get(String(b.id))||0):Number(b.stock||0);
+    if(ledger)ledgerValidatedPids.add(String(p.id));
     const already=items.filter(x=>String(x.batchId)===String(it.batchId)).reduce((n,x)=>n+Number(x.qty||0),0);
-    if(Math.max(0,Number(b.stock||0))<already)throw Error('Insufficient stock in batch '+(b.batchNumber||it.batchNumber||it.name)+'. Available: '+Math.max(0,Number(b.stock||0)));
+    if(available<already)throw Error('Insufficient stock in batch '+(b.batchNumber||it.batchNumber||it.name)+'. Available: '+available);
    }
   }
+  // Persist the bill first, then refresh only the batch/product stock values
+  // for medicines whose Purchase minus Sales ledger matched their old stock.
   bills.unshift(bill);
   if(!stockAlreadyReserved){
-   const byBatch=new Map();
-   for(const it of items)byBatch.set(String(it.batchId),(byBatch.get(String(it.batchId))||0)+Number(it.qty||0));
-   for(const [bid,qty] of byBatch){const b=batches.find(x=>String(x.id)===bid);if(b)b.stock=Math.max(0,Number(b.stock||0)-qty);}
-   for(const pid of new Set(items.map(it=>String(it.productId)))){
-    const p=products.find(x=>String(x.id)===pid);if(p)p.stock=batches.filter(b=>String(b.productId)===pid).reduce((n,b)=>n+Math.max(0,Number(b.stock||0)),0);
+   const touched=[...new Set(items.map(it=>String(it.productId)))];
+   for(const pid of touched){
+    const p=products.find(x=>String(x.id)===pid);if(!p)continue;
+    if(ledgerValidatedPids.has(pid)){
+     const stats=scheduleStats(p);p.stock=Math.max(0,Number(stats.purchaseQty||0)-Number(stats.salesQty||0));
+     const ledger=billingBatchLedger(p);
+     if(ledger){for(const [bid,qty] of ledger){const batch=batches.find(x=>String(x.id)===bid);if(batch)batch.stock=qty;}}
+    }else{
+     const soldForProduct=items.filter(x=>String(x.productId)===pid).reduce((n,x)=>n+Number(x.qty||0),0);
+     p.stock=Math.max(0,Number(p.stock||0)-soldForProduct);
+     for(const it of items.filter(x=>String(x.productId)===pid)){const b=batches.find(x=>String(x.id)===String(it.batchId));if(b)b.stock=Math.max(0,Number(b.stock||0)-Number(it.qty||0));}
+    }
    }
   }
-  const sm=get('stockMovements',[]);sm.push(...items.map((it,i)=>({id:bill.id+'_SM'+i,type:'SALE',productId:it.productId,batchId:it.batchId,batchNumber:it.batchNumber,qty:-Number(it.qty||0),reference:invoiceNumber,createdAt:new Date().toISOString()})));
-  await writeLargeMany({bills,stockMovements:sm});largeCache.bills=bills;largeCache.stockMovements=sm;set('batches',batches);set('products',products);
+  await writeLarge('bills',bills);largeCache.bills=bills;set('batches',batches);set('products',products);
+  const sm=get('stockMovements',[]);sm.push(...items.map((it,i)=>({id:bill.id+'_SM'+i,type:'SALE',productId:it.productId,batchId:it.batchId,batchNumber:it.batchNumber,qty:-Number(it.qty||0),reference:invoiceNumber,createdAt:new Date().toISOString()})));await writeLarge('stockMovements',sm);largeCache.stockMovements=sm;
   if(mobile){customers=customers.filter(c=>String(c.mobile||'')!==String(mobile));customers.push({name:customerName,mobile,lastDoctor:doctor,lastPurchaseDate:today(),lastBillNumber:invoiceNumber});set('customers',customers)}
   setPendingBills([...getPendingBills(),bill]);
   // Clear the cart only after all local writes have succeeded.
@@ -1184,11 +1109,11 @@ window.deleteBillRecord=async id=>{
 function billRow(b,compact=false){const id=esc(b.id||b.invoiceNumber),returned=b.returned?'<span class="returnedBadge">↩ Returned</span>':'';return '<div class="itemrow"><b>'+esc(b.invoiceNumber)+'</b> • '+esc(b.customerName||'Walk-in')+' <span class="right">'+money(b.grandTotal)+'</span><div class="small">'+esc(b.billDate||'')+' • '+esc(b.paymentMode||'')+'</div>'+returned+'<div class="actions"><button onclick="viewBill(\''+id+'\')">👁 View</button><button onclick="printBill(\''+id+'\')">🖨 Print</button><button class="secondary" onclick="saveBillPdf(\''+id+'\')">📄 Save PDF</button>'+(!b.returned?'<button class="danger" onclick="returnBill(\''+id+'\')">↩ Return</button>':'')+'<button class="ok" onclick="shareBill(\''+id+'\')">📤 Share</button></div></div>'}
 window.showBillActions=b=>{setTimeout(()=>{alert('Bill saved successfully. You can now Print, Save PDF or Share it from Recent Bills.')},100)};
 window.saveSupplier=async()=>{const name=$('sName').value.trim(),mobile=$('sMobile').value.trim(),address=$('sAddress').value.trim(),gst=$('sGst').value.trim();if(!name)return alert('Enter supplier/company name.');try{if(configured){const id=String(name).toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')||uid();await setDoc(doc(db,'suppliers',id),{name,mobile,address,gst,updatedAt:serverTimestamp(),createdAt:serverTimestamp()},{merge:true})}else{const i=suppliers.findIndex(x=>x.name.toLowerCase()===name.toLowerCase());const local={id:'S'+Date.now(),name,mobile,address,gst};if(i>=0)suppliers[i]=local;else suppliers.unshift(local);set('suppliers',suppliers)}alert('Supplier saved.');['sName','sMobile','sAddress','sGst'].forEach(id=>$(id).value='');renderAll()}catch(e){alert('Could not save supplier: '+e.message)}};function renderSuppliers(){const el=$('supplierList');if(!el)return;el.innerHTML=suppliers.map(x=>'<div class="itemrow"><b>'+esc(x.name)+'</b><br><span class="small">'+esc(x.mobile||'')+(x.address?' • '+esc(x.address):'')+(x.gst?' • GST: '+esc(x.gst):'')+'</span></div>').join('')||'<div class="small">No suppliers saved yet.</div>'}
-const backupCollections=['products','batches','bills','purchases','purchaseReturns','suppliers','customers','reminders','orders','stockMovements'];
+const backupCollections=['products','batches','bills','purchases','suppliers','customers','reminders','orders','stockMovements'];
 async function backupData(){
  const out={app:'SKMedKART Admin Portal',version:'5.6',createdAt:new Date().toISOString(),mode:configured?'firebase':'demo',collections:{}};
  if(configured){for(const name of backupCollections){const snap=await getDocs(collection(db,name));out.collections[name]=snap.docs.map(d=>({id:d.id,...d.data()}));}}
- else {const map={products,currentOrders,purchases,purchaseReturns:get('purchaseReturns',[]),batches,bills,customers,reminders,suppliers,stockMovements:get('stockMovements',[])};for(const name of backupCollections){const key=name==='orders'?'currentOrders':name;out.collections[name]=map[key]||[];}}
+ else {const map={products,currentOrders,purchases,batches,bills,customers,reminders,suppliers,stockMovements:get('stockMovements',[])};for(const name of backupCollections){const key=name==='orders'?'currentOrders':name;out.collections[name]=map[key]||[];}}
  return out;
 }
 window.downloadBackup=async()=>{try{const status=$('restoreStatus');if(status)status.textContent='Preparing backup...';const data=await backupData();const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='SKMedKART_BACKUP_'+today()+'_'+Date.now()+'.json';document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500);if(status)status.textContent='Backup downloaded successfully.';}catch(e){alert('Backup failed: '+e.message)}};
@@ -1440,7 +1365,7 @@ window.savePurchase=async()=>{
       // Never overwrite product-master purchase values while editing a purchase.
       // This prevents one purchase from changing another purchase's supplier/rate/GST context.
       originalProduct.stock=batches.filter(x=>String(x.productId)===String(originalProduct.id)).reduce((n,x)=>n+Math.max(0,Number(x.stock||0)),0);
-      await writeLarge('stockMovements',newStockMovements);largeCache.stockMovements=newStockMovements;set('batches',batches);set('products',products);await writeLarge('purchases',purchases);largeCache.purchases=purchases;setPendingPurchases(getPendingPurchases().map(x=>String(x.id)===String(updated.id)?updated:x));
+      set('stockMovements',newStockMovements);set('batches',batches);set('products',products);set('purchases',purchases);setPendingPurchases(getPendingPurchases().map(x=>String(x.id)===String(updated.id)?updated:x));
       editingPurchaseId=''; const cancel=$('purchaseEditCancel');if(cancel)cancel.remove();const btn=document.querySelector('#purchaseSaveBtn');if(btn)btn.textContent='💾 Save Purchase / Upload Stock';
       ['puProductSearch','puProduct','puBatch','puExpiry','puQty','puCost','puGst','puCostWithGst','puMrp','puSell','puManufacturer','puSupplier','puInvoice'].forEach(id=>{if($(id))$(id).value=''});if($('puMinQty'))$('puMinQty').value='10';if($('puCategory'))$('puCategory').value='Human Medicines';if($('puSchedule'))$('puSchedule').value='';if($('puDate'))$('puDate').value=today();
       renderAll(); alert('Purchase updated successfully. Stock was adjusted safely.'); return;
@@ -1457,7 +1382,7 @@ window.savePurchase=async()=>{
     // Purchase-specific cost/GST are deliberately NOT copied into the product master.
     // Every Purchase History row keeps its own supplier, rate and GST from the bill.
     purchases.unshift(purchase); const sm=get('stockMovements',[]);sm.push({id:purchase.id+'_SM',type:'PURCHASE',productId,batchId:productId+'__'+batchNumber,batchNumber,qty,reference:invoice||'PURCHASE',purchasePriceWithGst:purchase.purchasePriceWithGst,createdAt:new Date().toISOString()});
-    await writeLarge('stockMovements',sm);largeCache.stockMovements=sm;set('batches',batches);set('products',products);await writeLarge('purchases',purchases);largeCache.purchases=purchases;setPendingPurchases([...getPendingPurchases(),purchase]); schedulePendingPurchaseSync();
+    set('stockMovements',sm);set('batches',batches);set('products',products);set('purchases',purchases);setPendingPurchases([...getPendingPurchases(),purchase]); schedulePendingPurchaseSync();
     alert('Purchase saved. Stock increased and Purchase Price + GST calculated automatically.\nSaved safely on this phone.');
     savePurchaseHeaderDefaults();
     ['puProductSearch','puProduct','puBatch','puExpiry','puQty','puCost','puGst','puCostWithGst','puMrp','puSell','puManufacturer'].forEach(id=>{if($(id))$(id).value=''});if($('puMinQty'))$('puMinQty').value='10';if($('puCategory'))$('puCategory').value='Human Medicines';if($('puSchedule'))$('puSchedule').value='';loadPurchaseHeaderDefaults();renderAll()
@@ -1612,7 +1537,7 @@ window.viewPurchaseDetails=id=>{
  const returned=purchaseReturnRowsForPurchase(pu.id).reduce((n,r)=>n+Math.max(0,Number(r?.qty??r?.quantity??0)),0);
  const qty=Math.max(0,Number(pu.qty??pu.quantity??0));
  const total=Number(pu.purchasePriceWithGst??(Number(pu.purchasePrice||0)*(1+Number(pu.purchaseGstRate||0)/100)));
- $('billModalContent').innerHTML='<h3>🧾 Purchase Details</h3><div class="totalbox"><div class="totalrow"><span>Medicine</span><b>'+esc(pu.productName||pu.medicine||product?.name||'-')+'</b></div><div class="totalrow"><span>Purchase Date</span><b>'+esc(pu.purchaseDate||pu.date||pu.createdAt||'-')+'</b></div><div class="totalrow"><span>Supplier</span><b>'+esc(pu.supplier||pu.supplierName||'-')+'</b></div><div class="totalrow"><span>Invoice</span><b>'+esc(pu.invoice||pu.invoiceNo||'-')+'</b></div><div class="totalrow"><span>Batch</span><b>'+esc(pu.batchNumber||pu.batch||batch?.batchNumber||'-')+'</b></div><div class="totalrow"><span>Expiry</span><b>'+esc(pu.expiryDate||batch?.expiryDate||'-')+'</b></div><div class="totalrow"><span>Purchase Qty</span><b>'+qty+'</b></div><div class="totalrow"><span>Returned Qty</span><b>'+returned+'</b></div><div class="totalrow"><span>Remaining from Purchase</span><b>'+Math.max(0,qty-returned)+'</b></div><div class="totalrow"><span>Purchase Price</span><b>'+money(pu.purchasePrice)+'</b></div><div class="totalrow"><span>GST</span><b>'+Number(pu.purchaseGstRate||0).toFixed(2)+'%</b></div><div class="totalrow grand"><span>Unit Cost incl. GST</span><b>'+money(total)+'</b></div><div class="totalrow"><span>Current Batch Stock</span><b>'+Number(batch?.stock||0)+'</b></div><div class="totalrow"><span>Current Product Stock</span><b>'+Number(product?.stock||0)+'</b></div></div>';
+ $('billModalContent').innerHTML='<button class="secondary" style="float:right" onclick="closeBillView()">✕ Close</button><h3>🧾 Purchase Details</h3><div class="totalbox"><div class="totalrow"><span>Medicine</span><b>'+esc(pu.productName||pu.medicine||product?.name||'-')+'</b></div><div class="totalrow"><span>Purchase Date</span><b>'+esc(pu.purchaseDate||pu.date||pu.createdAt||'-')+'</b></div><div class="totalrow"><span>Supplier</span><b>'+esc(pu.supplier||pu.supplierName||'-')+'</b></div><div class="totalrow"><span>Invoice</span><b>'+esc(pu.invoice||pu.invoiceNo||'-')+'</b></div><div class="totalrow"><span>Batch</span><b>'+esc(pu.batchNumber||pu.batch||batch?.batchNumber||'-')+'</b></div><div class="totalrow"><span>Expiry</span><b>'+esc(pu.expiryDate||batch?.expiryDate||'-')+'</b></div><div class="totalrow"><span>Purchase Qty</span><b>'+qty+'</b></div><div class="totalrow"><span>Returned Qty</span><b>'+returned+'</b></div><div class="totalrow"><span>Remaining from Purchase</span><b>'+Math.max(0,qty-returned)+'</b></div><div class="totalrow"><span>Purchase Price</span><b>'+money(pu.purchasePrice)+'</b></div><div class="totalrow"><span>GST</span><b>'+Number(pu.purchaseGstRate||0).toFixed(2)+'%</b></div><div class="totalrow grand"><span>Unit Cost incl. GST</span><b>'+money(total)+'</b></div><div class="totalrow"><span>Current Batch Stock</span><b>'+Number(batch?.stock||0)+'</b></div><div class="totalrow"><span>Current Product Stock</span><b>'+Number(product?.stock||0)+'</b></div></div>';
  $('billModal').classList.remove('hidden');
 };
 
@@ -1650,17 +1575,10 @@ window.deletePurchase=async id=>{
      alert('Firebase/cloud mode is disabled for this build. Purchase deletion is local-only.');
      return;
    }
-   // Remove this purchase's remaining contribution from the exact batch.
-   // The sales safety check above ensures the other purchase rows can cover sales.
-   if(batch){
-     batch.stock=Math.max(0,Number(batch.stock||0)-qty);
-     if(product)product.stock=batches.filter(x=>String(x.productId)===String(product.id)).reduce((n,x)=>n+Math.max(0,Number(x.stock||0)),0);
-     set('batches',batches);set('products',products);
-   }
    purchases=remainingPurchases;
-   await writeLarge('purchases',purchases);largeCache.purchases=purchases;
+   set('purchases',purchases);
    setPendingPurchases(getPendingPurchases().filter(x=>String(x.id)!==String(purchase.id)));
-   const keptMoves=allMoves.filter(m=>String(m.id)!==String(purchase.id+'_SM'));await writeLarge('stockMovements',keptMoves);largeCache.stockMovements=keptMoves;
+   set('stockMovements',allMoves.filter(m=>String(m.id)!==String(purchase.id+'_SM')));
    repairLocalStockConsistency();
    loadAll();
    alert('Purchase deleted successfully. Stock was recalculated automatically.');
@@ -2033,7 +1951,7 @@ function renderScheduleList(){
  list.querySelectorAll('[data-schedule-view]').forEach(b=>b.addEventListener('click',()=>window.viewScheduleMedicine(b.getAttribute('data-schedule-view'))));
  list.querySelectorAll('[data-schedule-id]').forEach(s=>s.addEventListener('change',()=>window.setMedicineSchedule(s.getAttribute('data-schedule-id'),s.value)));
 }
-window.viewScheduleMedicine=id=>{const p=products.find(x=>x.id===id);if(!p)return alert('Medicine not found.');const st=scheduleStats(p);const purchaseRows=st.pur.slice(0,100).map(x=>'<div class="itemrow"><b>Purchase</b> • '+esc(x.purchaseDate||x.createdAt||'-')+'<br><span class="small">Qty '+Number(x.qty||0)+' • Batch '+esc(x.batchNumber||'-')+' • Supplier '+esc(x.supplier||'-')+' • Value '+money(Number(x.qty||0)*Number(x.purchasePriceWithGst??x.purchasePrice??0))+'</span></div>').join('')||'<div class="small">No purchase records.</div>';const salesRows=st.sales.slice(0,100).map(x=>'<div class="itemrow"><b>Sale '+esc(x.bill.invoiceNumber||'-')+'</b> • '+esc(x.bill.billDate||'-')+'<br><span class="small">Customer '+esc(x.bill.customerName||'-')+' • Qty '+Number(x.item.qty||x.item.quantity||0)+' • Value '+money(Number(x.item.qty||x.item.quantity||0)*Number(x.item.price||0))+'</span></div>').join('')||'<div class="small">No sales records.</div>';$('billModalContent').innerHTML='<h3>💊 '+esc(p.name)+'</h3><p><span class="pill">Schedule '+esc(scheduleValue(p)||'-')+'</span></p><div class="totalbox"><div class="totalrow"><span>Total Purchase Qty</span><b>'+st.purchaseQty+'</b></div><div class="totalrow"><span>Total Purchase Value</span><b>'+money(st.purchaseValue)+'</b></div><div class="totalrow"><span>Total Sales Qty</span><b>'+st.salesQty+'</b></div><div class="totalrow"><span>Total Sales Value</span><b>'+money(st.salesValue)+'</b></div><div class="totalrow grand"><span>Current Stock</span><span>'+Number(p.stock||0)+'</span></div></div><h4>Purchase History</h4>'+purchaseRows+'<h4>Sales History</h4>'+salesRows;$('billModal').classList.remove('hidden')};
+window.viewScheduleMedicine=id=>{const p=products.find(x=>x.id===id);if(!p)return alert('Medicine not found.');const st=scheduleStats(p);const purchaseRows=st.pur.slice(0,100).map(x=>'<div class="itemrow"><b>Purchase</b> • '+esc(x.purchaseDate||x.createdAt||'-')+'<br><span class="small">Qty '+Number(x.qty||0)+' • Batch '+esc(x.batchNumber||'-')+' • Supplier '+esc(x.supplier||'-')+' • Value '+money(Number(x.qty||0)*Number(x.purchasePriceWithGst??x.purchasePrice??0))+'</span></div>').join('')||'<div class="small">No purchase records.</div>';const salesRows=st.sales.slice(0,100).map(x=>'<div class="itemrow"><b>Sale '+esc(x.bill.invoiceNumber||'-')+'</b> • '+esc(x.bill.billDate||'-')+'<br><span class="small">Customer '+esc(x.bill.customerName||'-')+' • Qty '+Number(x.item.qty||x.item.quantity||0)+' • Value '+money(Number(x.item.qty||x.item.quantity||0)*Number(x.item.price||0))+'</span></div>').join('')||'<div class="small">No sales records.</div>';$('billModalContent').innerHTML='<button class="secondary" style="float:right" onclick="closeBillView()">✕ Close</button><h3>💊 '+esc(p.name)+'</h3><p><span class="pill">Schedule '+esc(scheduleValue(p)||'-')+'</span></p><div class="totalbox"><div class="totalrow"><span>Total Purchase Qty</span><b>'+st.purchaseQty+'</b></div><div class="totalrow"><span>Total Purchase Value</span><b>'+money(st.purchaseValue)+'</b></div><div class="totalrow"><span>Total Sales Qty</span><b>'+st.salesQty+'</b></div><div class="totalrow"><span>Total Sales Value</span><b>'+money(st.salesValue)+'</b></div><div class="totalrow grand"><span>Current Stock</span><span>'+Number(p.stock||0)+'</span></div></div><h4>Purchase History</h4>'+purchaseRows+'<h4>Sales History</h4>'+salesRows;$('billModal').classList.remove('hidden')};
 function reminderDateOf(r){return r.nextDate||r.reminderDate||'';}
 function reminderStatus(r){const ds=reminderDateOf(r);if(!ds)return 'No date';const due=new Date(ds+'T00:00:00');const now=new Date();now.setHours(0,0,0,0);const diff=Math.round((due-now)/86400000);if(diff<0)return 'Overdue '+Math.abs(diff)+' day(s)';if(diff===0)return 'Due today';if(diff===1)return 'Due tomorrow';return 'Due in '+diff+' days';}
 window.saveReminder=async()=>{const customerName=$('rCustomer').value.trim(),mobile=$('rMobile').value.trim(),medicine=$('rMedicine').value.trim(),reminderDate=$('rDate').value,repeatDays=Math.max(1,Number($('rRepeatDays')?.value)||30),mode=$('rMode')?.value||'Monthly Medicine',note=$('rNote')?.value.trim()||'';if(!customerName||!mobile||!medicine||!reminderDate)return alert('Complete customer, mobile, medicine and reminder date.');const r={customerName,mobile,medicine,reminderDate,nextDate:reminderDate,repeatDays,mode,note,status:'Pending'};try{if(configured)await addDoc(collection(db,'reminders'),{...r,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});else{r.id='R'+Date.now();r.createdAt=new Date().toISOString();reminders.push(r);persistReminders(reminders)}['rCustomer','rMobile','rMedicine','rDate','rNote'].forEach(id=>{$(id).value=''});if($('rRepeatDays'))$('rRepeatDays').value=30;alert('Customer reminder saved.');renderAll()}catch(e){alert(e.message)}};
