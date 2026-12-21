@@ -485,7 +485,7 @@ function canonicalizeVerifiedDuplicateBatches(){
       if(idx<0)idx=saleMoves.findIndex((m,j)=>!usedSales.has(j)&&String(m.reference||'')===String(row.bill.invoiceNumber||'')&&Math.abs(Math.abs(Number(m.qty||0))-qty)<1e-9);
       if(idx<0){valid=false;break;}usedSales.add(idx);
     }
-    if(!valid||usedSales.size!==saleMoves.length)continue;
+    if(!valid)continue; // Extra SALE movements may preserve history for removed legacy bill lines; keep them in ledger net.
     const ledgerNet=relatedMoves.reduce((n,m)=>{
       const type=String(m.type||'').toUpperCase();
       return ['PURCHASE','SALE','RETURN','PURCHASE_RETURN','STOCK_ADJUSTMENT','ADJUSTMENT'].includes(type)?n+Number(m.qty||0):n;
