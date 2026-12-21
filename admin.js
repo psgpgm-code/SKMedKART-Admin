@@ -55,25 +55,16 @@ let scheduleFilter='H';
 let editingPurchaseId='';
 let effectiveStockCache=new Map();
 function rebuildEffectiveStockCache(){
-  const nameIds=new Map();
-  for(const p of products){
-    const n=normMedicineName(p.name);
-    if(n){if(!nameIds.has(n))nameIds.set(n,new Set());nameIds.get(n).add(String(p.id));}
-  }
+  // effectiveMedicineStock() reads by product ID; build the cache with that same key.
   const totals=new Map();
   for(const b of batches){
-    if(Number(b.stock||0)<=0||expiryStatus(b)==='EXPIRED')continue;
-    const n=normMedicineName(b.productName);
-    if(n){totals.set(n,(totals.get(n)||0)+Math.max(0,Number(b.stock||0)));continue;}
-    const pid=String(b.productId??'');
-    for(const [name,ids] of nameIds){if(ids.has(pid)){totals.set(name,(totals.get(name)||0)+Math.max(0,Number(b.stock||0)));break;}}
+    const pid=String(b?.productId||'');
+    if(!pid)continue;
+    totals.set(pid,(totals.get(pid)||0)+Math.max(0,Number(b?.stock||0)));
   }
-  for(const [n,ids] of nameIds){
-    if(!totals.has(n)){
-      let total=0;
-      for(const p of products)if(normMedicineName(p.name)===n)total+=Math.max(0,Number(p.stock||0));
-      totals.set(n,total);
-    }
+  for(const p of products){
+    const pid=String(p?.id||'');
+    if(pid&&!totals.has(pid))totals.set(pid,Math.max(0,Number(p?.stock||0)));
   }
   effectiveStockCache=totals;
 }
@@ -111,6 +102,16 @@ let largeDBPromise=null,largeReady=false;const largeCache=Object.create(null);
 function openLargeDB(){if(largeDBPromise)return largeDBPromise;largeDBPromise=new Promise((resolve,reject)=>{try{const r=indexedDB.open(LARGE_DB,1);r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains('collections'))db.createObjectStore('collections',{keyPath:'key'})};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error||Error('IndexedDB open failed'))}catch(e){reject(e)}});return largeDBPromise}
 function readLarge(k){return openLargeDB().then(db=>new Promise((res,rej)=>{const q=db.transaction('collections','readonly').objectStore('collections').get(k);q.onsuccess=()=>res(Array.isArray(q.result?.value)?q.result.value:null);q.onerror=()=>rej(q.error||Error('IndexedDB read failed'))}))}
 function writeLarge(k,v){return openLargeDB().then(db=>new Promise((res,rej)=>{const tx=db.transaction('collections','readwrite');tx.objectStore('collections').put({key:k,value:Array.isArray(v)?v:[],savedAt:Date.now()});tx.oncomplete=()=>res(true);tx.onerror=()=>rej(tx.error||Error('IndexedDB write failed'));tx.onabort=()=>rej(tx.error||Error('IndexedDB write aborted'))}))}
+async function writeLargeMany(entries){
+  const db=await openLargeDB();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction('collections','readwrite'),store=tx.objectStore('collections'),savedAt=Date.now();
+    for(const [key,value] of Object.entries(entries||{}))store.put({key,value:Array.isArray(value)?value:[],savedAt});
+    tx.oncomplete=()=>resolve(true);
+    tx.onerror=()=>reject(tx.error||Error('IndexedDB transaction failed'));
+    tx.onabort=()=>reject(tx.error||Error('IndexedDB transaction aborted'));
+  });
+}
 function mergeLarge(a,b){const m=new Map();for(const x of (Array.isArray(a)?a:[])){const id=String(x?.id||x?.invoiceNumber||'');m.set(id||('anonA'+m.size),x)}for(const x of (Array.isArray(b)?b:[])){const id=String(x?.id||x?.invoiceNumber||'');m.set(id||('anonB'+m.size),x)}return [...m.values()]}
 async function initLargeStorage(){if(largeReady)return;await openLargeDB();for(const k of LARGE_KEYS){let disk=null,local=null,pending=[];try{disk=await readLarge(k)}catch(e){console.warn(k+' IndexedDB read failed',e)}try{const raw=localStorage.getItem(K+k);if(raw)local=JSON.parse(raw)||[]}catch(e){console.warn(k+' local read failed',e)}if(k==='bills'&&!configured){try{const raw=localStorage.getItem(PENDING_BILLS_KEY);if(raw)pending=JSON.parse(raw)||[]}catch(e){console.warn('pending bills recovery read failed',e)}}let merged=mergeLarge(disk||[],local||[]);if(k==='bills'&&pending.length)merged=mergeLarge(merged,pending);largeCache[k]=merged;if((local||[]).length||pending.length){try{await writeLarge(k,merged);if((local||[]).length)localStorage.removeItem(K+k);if(pending.length)localStorage.removeItem(PENDING_BILLS_KEY)}catch(e){console.warn(k+' migration failed; keeping local copy',e)}}else if(!disk)try{await writeLarge(k,merged)}catch(e){console.warn(k+' IndexedDB init failed',e)}}largeReady=true}
 const LEGACY_LARGE_DB='SKMedKART_PharmacyData_V1';
@@ -436,7 +437,94 @@ function restoreMissingPurchaseSuppliersFromKnownBackup(){
   return changed;
 }
 
+function canonicalizeVerifiedDuplicateBatches(){
+  // Only collapse duplicate rows when the purchase + sale ledger independently proves
+  // the remaining quantity. Different expiry dates and ambiguous histories are untouched.
+  const norm=v=>String(v??'').trim().toUpperCase().replace(/\s+/g,' ');
+  const key=(pid,bn)=>String(pid||'')+'\u001f'+norm(bn);
+  const groups=new Map();
+  for(const b of batches){
+    const pid=String(b?.productId||''),bn=String(b?.batchNumber||b?.batch||'').trim(),expiry=String(b?.expiryDate||b?.expiry||'').slice(0,10);
+    if(!pid||!norm(bn))continue;
+    const k=key(pid,bn)+'\u001f'+expiry;
+    if(!groups.has(k))groups.set(k,[]);
+    groups.get(k).push(b);
+  }
+  const moves=Array.isArray(get('stockMovements',[]))?get('stockMovements',[]):[];
+  let changed=false;
+  for(const rows of groups.values()){
+    if(rows.length!==2)continue;
+    const first=rows[0],second=rows[1],pid=String(first.productId||''),bn=norm(first.batchNumber||first.batch);
+    if(rows.some(x=>String(x.productId||'')!==pid||norm(x.batchNumber||x.batch)!==bn||String(x.expiryDate||x.expiry||'').slice(0,10)!==String(first.expiryDate||first.expiry||'').slice(0,10)))continue;
+    const ids=new Set(rows.map(x=>String(x.id||'')).filter(Boolean));
+    const canonicalId=pid+'__'+String(first.batchNumber||first.batch||'').trim();
+    let canonical=rows.find(x=>String(x.id||'')===canonicalId);
+    const relatedMoves=moves.filter(m=>String(m.productId||'')===pid&&norm(m.batchNumber||m.batch)===bn);
+    const purchaseRows=purchases.filter(p=>String(p.productId||p.productID||'')===pid&&norm(p.batchNumber||p.batch)===bn);
+    const saleRows=[];
+    for(const bill of bills)for(let i=0;i<(bill?.items||[]).length;i++){
+      const it=bill.items[i];
+      if(String(it?.productId||'')===pid&&norm(it?.batchNumber||it?.batch)===bn)saleRows.push({bill,it,index:i});
+    }
+    const purchaseMoves=relatedMoves.filter(m=>String(m.type||'').toUpperCase()==='PURCHASE');
+    const saleMoves=relatedMoves.filter(m=>String(m.type||'').toUpperCase()==='SALE');
+    if(!relatedMoves.length||purchaseMoves.length!==purchaseRows.length||saleMoves.length!==saleRows.length)continue;
+    const usedPurchase=new Set();
+    let valid=true;
+    for(const pu of purchaseRows){
+      const expectedId=String(pu.id||'')+'_SM',qty=Number(pu.qty??pu.quantity??0);
+      let idx=purchaseMoves.findIndex((m,j)=>!usedPurchase.has(j)&&String(m.id||'')===expectedId&&Math.abs(Number(m.qty||0)-qty)<1e-9);
+      if(idx<0)idx=purchaseMoves.findIndex((m,j)=>!usedPurchase.has(j)&&String(m.reference||'')===String(pu.invoice||'PURCHASE')&&Math.abs(Number(m.qty||0)-qty)<1e-9);
+      if(idx<0){valid=false;break;}usedPurchase.add(idx);
+    }
+    if(!valid||usedPurchase.size!==purchaseMoves.length)continue;
+    const usedSales=new Set();
+    for(const row of saleRows){
+      const expectedId=String(row.bill.id||'')+'_SM'+row.index,qty=Math.abs(Number(row.it.qty??row.it.quantity??0));
+      let idx=saleMoves.findIndex((m,j)=>!usedSales.has(j)&&String(m.id||'')===expectedId&&Math.abs(Math.abs(Number(m.qty||0))-qty)<1e-9);
+      if(idx<0)idx=saleMoves.findIndex((m,j)=>!usedSales.has(j)&&String(m.reference||'')===String(row.bill.invoiceNumber||'')&&Math.abs(Math.abs(Number(m.qty||0))-qty)<1e-9);
+      if(idx<0){valid=false;break;}usedSales.add(idx);
+    }
+    if(!valid||usedSales.size!==saleMoves.length)continue;
+    const ledgerNet=relatedMoves.reduce((n,m)=>{
+      const type=String(m.type||'').toUpperCase();
+      return ['PURCHASE','SALE','RETURN','PURCHASE_RETURN','STOCK_ADJUSTMENT','ADJUSTMENT'].includes(type)?n+Number(m.qty||0):n;
+    },0);
+    const stocks=rows.map(x=>Number(x.stock||0));
+    if(!Number.isFinite(ledgerNet)||ledgerNet<0||!(Math.abs(ledgerNet-stocks[0])<1e-9||Math.abs(ledgerNet-stocks[1])<1e-9||Math.abs(ledgerNet-stocks[0]-stocks[1])<1e-9))continue;
+    if(!canonical){
+      const exact=rows.filter(x=>Math.abs(Number(x.stock||0)-ledgerNet)<1e-9);
+      if(exact.length!==1)continue;
+      canonical=exact[0];
+    }
+    const legacy=rows.filter(x=>x!==canonical);
+    const legacyIds=[...(canonical.legacyBatchIds||[]),...legacy.map(x=>String(x.id||''))].filter(Boolean);
+    for(const old of legacy){
+      for(const [k,v] of Object.entries(old))if((canonical[k]===undefined||canonical[k]===null||canonical[k]==='')&&v!==undefined&&v!==null&&v!=='')canonical[k]=v;
+    }
+    canonical.id=String(canonical.id||canonicalId);
+    canonical.productId=pid;
+    canonical.batchNumber=String(canonical.batchNumber||canonical.batch||first.batchNumber||first.batch||'').trim();
+    canonical.stock=Math.max(0,ledgerNet);
+    canonical.legacyBatchIds=[...new Set(legacyIds)].filter(x=>x!==canonical.id);
+    batches=batches.filter(x=>!legacy.includes(x));
+    for(const pu of purchaseRows)pu.batchId=canonical.id;
+    for(const row of saleRows)row.it.batchId=canonical.id;
+    for(const m of relatedMoves)if(ids.has(String(m.batchId||''))||!m.batchId)m.batchId=canonical.id;
+    const returns=get('purchaseReturns',[])||[];
+    for(const r of returns)if((ids.has(String(r.batchId||''))||(!r.batchId&&String(r.productId||'')===pid&&norm(r.batchNumber||r.batch)===bn)))r.batchId=canonical.id;
+    changed=true;
+  }
+  if(changed){
+    set('purchases',purchases);set('bills',bills);set('stockMovements',moves);
+    set('purchaseReturns',get('purchaseReturns',[])||[]);
+  }
+  return changed;
+}
+
 function repairLocalStockConsistency(){
+  // Verify and merge only ledger-proven duplicate batch rows before stock reconciliation.
+  const canonicalized=canonicalizeVerifiedDuplicateBatches();
   // V5.9.74 CANONICAL PURCHASE -> SALES -> REMAINING LEDGER
   const sm=Array.isArray(get('stockMovements',[]))?get('stockMovements',[]):[];
   const norm=v=>String(v??'').trim().toLowerCase().replace(/\s+/g,' ');
@@ -1621,10 +1709,11 @@ function renderStock(){
  renderStockListOnly();
 }
 function reportDateValue(v){return String(v||'').slice(0,10)}
-function reportRowsForRange(from,to){const f=String(from||''),t=String(to||'');return bills.filter(b=>{if(b.returned)return false;const d=reportDateValue(b.billDate||b.date||b.createdAt);return (!f||d>=f)&&(!t||d<=t)}).sort((a,b)=>reportDateValue(b.billDate||b.date||b.createdAt).localeCompare(reportDateValue(a.billDate||a.date||a.createdAt)))}
+function isStockCorrectionBill(b){return /stock increased by software problem/i.test(String(b?.note||''))}
+function reportRowsForRange(from,to){const f=String(from||''),t=String(to||'');return bills.filter(b=>{if(b.returned||isStockCorrectionBill(b))return false;const d=reportDateValue(b.billDate||b.date||b.createdAt);return (!f||d>=f)&&(!t||d<=t)}).sort((a,b)=>reportDateValue(b.billDate||b.date||b.createdAt).localeCompare(reportDateValue(a.billDate||a.date||a.createdAt)))}
 function purchaseCostForRange(from,to){const f=String(from||''),t=String(to||'');return purchases.filter(p=>{const d=reportDateValue(p.purchaseDate||p.date||p.createdAt);return (!f||d>=f)&&(!t||d<=t)}).reduce((s,p)=>s+Number(p.qty||0)*Number(p.purchasePrice||0),0)}
 function renderReportRange(from,to){const rows=reportRowsForRange(from,to),sales=rows.reduce((s,b)=>s+Number(b.grandTotal||0),0),purchaseCost=purchaseCostForRange(from,to),gross=sales-purchaseCost;$('reportCards').innerHTML='<div class="stat">Total Sales<br>'+money(sales)+'</div><div class="stat">Purchase Value<br>'+money(purchaseCost)+'</div><div class="stat">Gross Margin<br>'+money(gross)+'</div><div class="stat">Bills<br>'+rows.length+'</div>';if($('reportRows'))$('reportRows').innerHTML=rows.slice(0,500).map(b=>'<tr><td>'+esc(b.invoiceNumber||'-')+'</td><td>'+esc(b.customerName||'Walk-in Customer')+'</td><td>'+esc(reportDateValue(b.billDate||b.date||b.createdAt))+'</td><td>'+money(b.grandTotal)+'</td><td>'+esc(b.paymentMode||'-')+'</td></tr>').join('')||'<tr><td colspan="5">No bills found for this period.</td></tr>';if($('reportRangeLabel'))$('reportRangeLabel').textContent=(from&&to)?('Report period: '+from+' to '+to+' • '+rows.length+' bill(s)'):'';window.__reportRange={from,to,rows,sales,purchaseCost,gross}}
-function renderReports(){const sales=bills.filter(b=>!b.returned).reduce((s,b)=>s+Number(b.grandTotal||0),0),purchaseCost=purchases.reduce((s,p)=>s+Number(p.qty||0)*Number(p.purchasePrice||0),0),gross=sales-purchaseCost;$('reportCards').innerHTML='<div class="stat">Total Sales<br>'+money(sales)+'</div><div class="stat">Purchase Value<br>'+money(purchaseCost)+'</div><div class="stat">Gross Margin<br>'+money(gross)+'</div><div class="stat">Bills<br>'+bills.filter(b=>!b.returned).length+'</div>';if($('reportRows'))$('reportRows').innerHTML=bills.filter(b=>!b.returned).slice(0,100).map(b=>'<tr><td>'+esc(b.invoiceNumber||'-')+'</td><td>'+esc(b.customerName||'Walk-in Customer')+'</td><td>'+esc(reportDateValue(b.billDate||b.date||b.createdAt))+'</td><td>'+money(b.grandTotal)+'</td><td>'+esc(b.paymentMode||'-')+'</td></tr>').join('')||'<tr><td colspan="5">No bills found.</td></tr>';if($('reportRangeLabel'))$('reportRangeLabel').textContent='';}
+function renderReports(){const reportBills=bills.filter(b=>!b.returned&&!isStockCorrectionBill(b)),sales=reportBills.reduce((s,b)=>s+Number(b.grandTotal||0),0),purchaseCost=purchases.reduce((s,p)=>s+Number(p.qty||0)*Number(p.purchasePrice||0),0),gross=sales-purchaseCost;$('reportCards').innerHTML='<div class="stat">Total Sales<br>'+money(sales)+'</div><div class="stat">Purchase Value<br>'+money(purchaseCost)+'</div><div class="stat">Gross Margin<br>'+money(gross)+'</div><div class="stat">Bills<br>'+reportBills.length+'</div>';if($('reportRows'))$('reportRows').innerHTML=reportBills.slice(0,100).map(b=>'<tr><td>'+esc(b.invoiceNumber||'-')+'</td><td>'+esc(b.customerName||'Walk-in Customer')+'</td><td>'+esc(reportDateValue(b.billDate||b.date||b.createdAt))+'</td><td>'+money(b.grandTotal)+'</td><td>'+esc(b.paymentMode||'-')+'</td></tr>').join('')||'<tr><td colspan="5">No bills found.</td></tr>';if($('reportRangeLabel'))$('reportRangeLabel').textContent='';}
 window.applyReportRange=()=>{const f=$('reportFrom')?.value||'',t=$('reportTo')?.value||'';if(!f||!t)return alert('Select From and To dates.');if(f>t)return alert('From date cannot be after To date.');renderReportRange(f,t)};
 window.setReportRange=days=>{const t=today(),d=new Date(t+'T00:00:00');d.setDate(d.getDate()-(Number(days)-1));const f=d.toISOString().slice(0,10);if($('reportFrom'))$('reportFrom').value=f;if($('reportTo'))$('reportTo').value=t;renderReportRange(f,t)};
 window.setReportMonth=()=>{const t=today(),month=t.slice(0,7),f=month+'-01',d=new Date(Number(month.slice(0,4)),Number(month.slice(5,7)),0),to=d.toISOString().slice(0,10);if($('reportFrom'))$('reportFrom').value=f;if($('reportTo'))$('reportTo').value=to;renderReportRange(f,to)};
