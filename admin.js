@@ -554,16 +554,26 @@ async function repairLocalStockConsistency(){
   for(const pu of purchases){const q=Math.max(0,Number(pu?.qty??pu?.quantity??0));if(!q)continue;const prod=resolveProduct(pu?.productId||pu?.productID,pu?.productName||pu?.medicine||pu?.name);if(!prod)continue;const b=resolveBatch(prod,pu?.batchNumber||pu?.batch,pu?.batchId||'');if(!b)continue;const bid=String(b.id);purchaseQtyByBatch.set(bid,(purchaseQtyByBatch.get(bid)||0)+q)}
   const saleQtyByBatch=new Map(),seenBills=new Set();
   for(const bill of bills){const billId=String(bill?.id||'');if(!billId||seenBills.has(billId)||bill?.returned)continue;seenBills.add(billId);for(const it of (bill?.items||[])){const q=Math.max(0,Number(it?.qty??it?.quantity??0));if(!q)continue;const prod=resolveProduct(it?.productId,it?.name||it?.productName||it?.medicine);if(!prod)continue;const b=resolveBatch(prod,it?.batchNumber||it?.batch,it?.batchId||'');if(!b)continue;const bid=String(b.id);saleQtyByBatch.set(bid,(saleQtyByBatch.get(bid)||0)+q)}}
-  const adjustmentByBatch=new Map();
-  for(const m of sm){const type=String(m?.type||'').toUpperCase();if(type!=='STOCK_ADJUSTMENT'&&type!=='ADJUSTMENT')continue;const prod=resolveProduct(m?.productId,m?.productName||m?.medicine);if(!prod)continue;const b=resolveBatch(prod,m?.batchNumber||m?.batch,m?.batchId||'');if(!b)continue;const bid=String(b.id);adjustmentByBatch.set(bid,(adjustmentByBatch.get(bid)||0)+Number(m?.qty||0))}
+  const adjustmentByBatch=new Map(),customerReturnByBatch=new Map();
+  for(const m of sm){
+    const type=String(m?.type||'').toUpperCase();
+    if(type!=='STOCK_ADJUSTMENT'&&type!=='ADJUSTMENT'&&type!=='RETURN')continue;
+    const prod=resolveProduct(m?.productId,m?.productName||m?.medicine);if(!prod)continue;
+    const b=resolveBatch(prod,m?.batchNumber||m?.batch,m?.batchId||'');if(!b)continue;
+    const bid=String(b.id),qty=Number(m?.qty||0);
+    if(type==='RETURN')customerReturnByBatch.set(bid,(customerReturnByBatch.get(bid)||0)+Math.max(0,qty));
+    else adjustmentByBatch.set(bid,(adjustmentByBatch.get(bid)||0)+qty);
+  }
   // Supplier returns are stored separately from the original purchase quantity.
   const purchaseReturnByBatch=new Map();
   for(const r of (get('purchaseReturns',[])||[])){
     const q=Math.max(0,Number(r?.qty||r?.quantity||0)); if(!q)continue;
-    const bid=String(r?.batchId||''); if(!bid)continue;
+    const prod=resolveProduct(r?.productId,r?.productName||r?.medicine);
+    const b=resolveBatch(prod,r?.batchNumber||r?.batch,r?.batchId||'');if(!b)continue;
+    const bid=String(b.id);
     purchaseReturnByBatch.set(bid,(purchaseReturnByBatch.get(bid)||0)+q);
   }
-  for(const b of batches){const bid=String(b?.id||'');if(!bid)continue;let stock;if(purchaseQtyByBatch.has(bid)){const opening=(b?.openingStockSource==='MANUAL'||b?.openingStockSource==='OPENING_STOCK')?Math.max(0,Number(b?.openingStock||0)):0;stock=Math.max(0,opening+Number(purchaseQtyByBatch.get(bid)||0)-Number(saleQtyByBatch.get(bid)||0)-Number(purchaseReturnByBatch.get(bid)||0)+Number(adjustmentByBatch.get(bid)||0));b.stock=stock}else{stock=Math.max(0,Number(b?.stock||0))}const pid=String(b?.productId||'');if(pid)stockByProduct.set(pid,(stockByProduct.get(pid)||0)+stock)}
+  for(const b of batches){const bid=String(b?.id||'');if(!bid)continue;let stock;if(purchaseQtyByBatch.has(bid)){const opening=(b?.openingStockSource==='MANUAL'||b?.openingStockSource==='OPENING_STOCK')?Math.max(0,Number(b?.openingStock||0)):0;stock=Math.max(0,opening+Number(purchaseQtyByBatch.get(bid)||0)-Number(saleQtyByBatch.get(bid)||0)+Number(customerReturnByBatch.get(bid)||0)-Number(purchaseReturnByBatch.get(bid)||0)+Number(adjustmentByBatch.get(bid)||0));b.stock=stock}else{stock=Math.max(0,Number(b?.stock||0))}const pid=String(b?.productId||'');if(pid)stockByProduct.set(pid,(stockByProduct.get(pid)||0)+stock)}
   for(const p of products){const pid=String(p?.id||'');if(!pid)continue;const hasBatch=batches.some(b=>String(b?.productId||'')===pid);p.stock=hasBatch?Math.max(0,Number(stockByProduct.get(pid)||0)):Math.max(0,Number(p?.stock||0))}
   set('products',products);await writeLarge('batches',batches);largeCache.batches=batches;localStorage.setItem('skm_stock_reconciled_v12','yes');
 }
