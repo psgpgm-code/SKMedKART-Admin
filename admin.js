@@ -542,6 +542,7 @@ async function repairLocalStockConsistency(){
   await canonicalizeVerifiedDuplicateBatches();
   // V5.9.74 CANONICAL PURCHASE -> SALES -> REMAINING LEDGER
   const sm=Array.isArray(get('stockMovements',[]))?get('stockMovements',[]):[];
+  const stockByProduct=new Map();
   const norm=v=>String(v??'').trim().toLowerCase().replace(/\s+/g,' ');
   const productById=new Map(products.map(p=>[String(p?.id||''),p]).filter(x=>x[0]));
   const batchById=new Map(batches.map(b=>[String(b?.id||''),b]).filter(x=>x[0]));
