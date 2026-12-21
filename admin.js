@@ -898,22 +898,34 @@ window.saveBill=async()=>{
  const stockAlreadyReserved=!!(configured&&sourceOrder&&orderHasStockReservation(sourceOrder)&&!sourceOrder.stockRestored); // Local-safe mode never trusts legacy online reservations.
  bill.stockAlreadyReserved=stockAlreadyReserved;
  if(saveBtn){saveBtn.dataset.saving='1';saveBtn.disabled=true;saveBtn.setAttribute('aria-busy','true');saveBtn.textContent='⏳ Saving Bill...';}
+ const billBefore={bills:bills.slice(),batches:batches.map(x=>({...x})),products:products.map(x=>({...x})),stockMovements:(get('stockMovements',[])||[]).map(x=>({...x}))};
+ let billCoreCommitted=false;
  try{
-  // Validate every line against the exact selected batch before changing anything.
+  // Validate against aggregated quantities: repeated lines for one batch must not bypass stock limits.
+  const requiredByBatch=new Map();
   for(const it of items){
-   const b=batches.find(x=>String(x.id)===String(it.batchId)),p=products.find(x=>String(x.id)===String(it.productId));
-   if(!b||!p)throw Error('Selected medicine/batch is no longer available. Refresh and add it again.');
+   const bid=String(it.batchId||''),b=batches.find(x=>String(x.id)===bid),p=products.find(x=>String(x.id)===String(it.productId));
+   if(!b||!p||String(b.productId||'')!==String(p.id))throw Error('Selected medicine/batch is no longer available or does not belong to this product. Refresh and add it again.');
    if(expiryStatus(b)==='EXPIRED')throw Error('Expired batch cannot be billed: '+(b.batchNumber||it.batchNumber||it.name));
-   if(!stockAlreadyReserved && Number(b.stock||0)<Number(it.qty||0))throw Error('Insufficient stock in batch '+(b.batchNumber||it.batchNumber||it.name)+'. Available: '+Number(b.stock||0));
+   requiredByBatch.set(bid,(requiredByBatch.get(bid)||0)+Number(it.qty||0));
+  }
+  if(!stockAlreadyReserved)for(const [bid,requiredQty] of requiredByBatch){
+   const b=batches.find(x=>String(x.id)===bid);
+   if(!b||Number(b.stock||0)<requiredQty)throw Error('Insufficient stock in batch '+(b?.batchNumber||bid)+'. Required: '+requiredQty+'; Available: '+Number(b?.stock||0));
   }
   if(!stockAlreadyReserved){
    for(const it of items){const b=batches.find(x=>String(x.id)===String(it.batchId));b.stock=Math.max(0,Number(b.stock||0)-Number(it.qty||0));}
    const touched=[...new Set(items.map(it=>String(it.productId)))];
    for(const pid of touched){const p=products.find(x=>String(x.id)===pid);if(p)p.stock=batches.filter(x=>String(x.productId)===pid).reduce((n,x)=>n+Math.max(0,Number(x.stock||0)),0);}
   }
-  // Persist the complete local bill transaction before any UI refresh.
-  bills.unshift(bill);await writeLarge('bills',bills);largeCache.bills=bills;set('batches',batches);set('products',products);
-  const sm=get('stockMovements',[]);sm.push(...items.map((it,i)=>({id:bill.id+'_SM'+i,type:'SALE',productId:it.productId,batchId:it.batchId,batchNumber:it.batchNumber,qty:-Number(it.qty||0),reference:invoiceNumber,createdAt:new Date().toISOString()})));await writeLarge('stockMovements',sm);largeCache.stockMovements=sm;
+  // Bills, batches and their movements commit in one IndexedDB transaction.
+  const sm=get('stockMovements',[]).slice();
+  sm.push(...items.map((it,i)=>({id:bill.id+'_SM'+i,type:'SALE',productId:it.productId,batchId:it.batchId,batchNumber:it.batchNumber,qty:-Number(it.qty||0),reference:invoiceNumber,createdAt:new Date().toISOString()})));
+  bills.unshift(bill);
+  await writeLargeMany({bills,batches,stockMovements:sm});
+  largeCache.bills=bills;largeCache.batches=batches;largeCache.stockMovements=sm;
+  billCoreCommitted=true;
+  set('products',products);
   if(mobile){customers=customers.filter(c=>String(c.mobile||'')!==String(mobile));customers.push({name:customerName,mobile,lastDoctor:doctor,lastPurchaseDate:today(),lastBillNumber:invoiceNumber});set('customers',customers)}
   setPendingBills([...getPendingBills(),bill]);
   // Clear the cart only after all local writes have succeeded.
@@ -923,6 +935,10 @@ window.saveBill=async()=>{
   alert('Bill saved: '+invoiceNumber+'\nSaved safely on this phone.');
   window.showBillActions?.(bill);
  }catch(e){
+  if(!billCoreCommitted){
+   bills=billBefore.bills;batches=billBefore.batches;products=billBefore.products;
+   largeCache.bills=bills;largeCache.batches=batches;largeCache.stockMovements=billBefore.stockMovements;
+  }
   console.error('Could not save bill:',e);
   alert('Could not save bill: '+(e?.message||String(e)));
  }finally{
