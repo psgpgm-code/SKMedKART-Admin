@@ -1239,6 +1239,7 @@ window.savePurchase=async()=>{
   const gst=window.calculatePurchaseGst(); const category=$('puCategory')?.value||product?.cat||'Human Medicines';
   const schedule=['H','H1'].includes(String($('puSchedule')?.value||'').toUpperCase())?String($('puSchedule').value).toUpperCase():'';
   if(!typedName||!batchNumber||!expiryDate||!qty)return alert('Complete Medicine Name, Batch No., Expiry Date and Purchase Qty.');
+  const purchaseBefore={products:products.map(x=>({...x})),batches:batches.map(x=>({...x})),purchases:purchases.map(x=>({...x})),stockMovements:(get('stockMovements',[])||[]).map(x=>({...x}))};
   try{
     if(editingPurchaseId){
       const purchase=purchases.find(x=>String(x.id)===String(editingPurchaseId)); if(!purchase)return alert('Purchase record not found. Please refresh and try again.');
@@ -1301,7 +1302,9 @@ window.savePurchase=async()=>{
       // Never overwrite product-master purchase values while editing a purchase.
       // This prevents one purchase from changing another purchase's supplier/rate/GST context.
       originalProduct.stock=batches.filter(x=>String(x.productId)===String(originalProduct.id)).reduce((n,x)=>n+Math.max(0,Number(x.stock||0)),0);
-      set('stockMovements',newStockMovements);set('batches',batches);set('products',products);set('purchases',purchases);setPendingPurchases(getPendingPurchases().map(x=>String(x.id)===String(updated.id)?updated:x));
+      await writeLargeMany({stockMovements:newStockMovements,batches,purchases});
+      largeCache.stockMovements=newStockMovements;largeCache.batches=batches;largeCache.purchases=purchases;
+      set('products',products);setPendingPurchases(getPendingPurchases().map(x=>String(x.id)===String(updated.id)?updated:x));
       editingPurchaseId=''; const cancel=$('purchaseEditCancel');if(cancel)cancel.remove();const btn=document.querySelector('#purchaseSaveBtn');if(btn)btn.textContent='💾 Save Purchase / Upload Stock';
       ['puProductSearch','puProduct','puBatch','puExpiry','puQty','puCost','puGst','puCostWithGst','puMrp','puSell','puManufacturer','puSupplier','puInvoice'].forEach(id=>{if($(id))$(id).value=''});if($('puMinQty'))$('puMinQty').value='10';if($('puCategory'))$('puCategory').value='Human Medicines';if($('puSchedule'))$('puSchedule').value='';if($('puDate'))$('puDate').value=today();
       renderAll(); alert('Purchase updated successfully. Stock was adjusted safely.'); return;
@@ -1309,20 +1312,36 @@ window.savePurchase=async()=>{
     const productId=product?.id||('product_'+uid());
     const purchase={id:'PU'+Date.now()+Math.random().toString(36).slice(2,8),productId,productName:product?.name||typedName,category,cat:category,schedule,qty,batchNumber,expiryDate,manufacturer,manufacturerDetails:manufacturer,supplier,invoice,purchaseDate:$('puDate').value||today(),purchasePrice:gst.base,purchaseGstRate:gst.rate,purchasePriceWithGst:gst.total,mrp:Number($('puMrp').value)||0,sellingPrice:Number($('puSell').value)||Number(product?.price||0),minQty};
     if(!product){product={id:productId,name:typedName,cat:purchase.category,category:purchase.category,schedule:purchase.schedule,manufacturer:purchase.manufacturer,manufacturerDetails:purchase.manufacturerDetails,price:purchase.sellingPrice,stock:0,lowStockLevel:minQty,active:true};products.push(product)} else {product.cat=purchase.category;product.category=purchase.category;product.lowStockLevel=minQty;if(purchase.schedule)product.schedule=purchase.schedule;if(purchase.manufacturer)Object.assign(product,{manufacturer:purchase.manufacturer,manufacturerDetails:purchase.manufacturerDetails})}
-    let b=batches.find(x=>x.productId===productId&&x.batchNumber===batchNumber); if(b){
-      b.stock=Number(b.stock||0)+qty;b.expiryDate=expiryDate;b.category=purchase.category;b.manufacturer=purchase.manufacturer;b.manufacturerDetails=purchase.manufacturerDetails;b.cat=purchase.category;b.schedule=purchase.schedule;b.sellingPrice=purchase.sellingPrice;b.mrp=purchase.mrp;
-      // Do NOT overwrite existing batch supplier/purchase cost/GST. Those values
-      // are purchase-entry specific and remain in Purchase History.
-    } else {b={id:productId+'__'+batchNumber,...purchase,stock:qty};batches.push(b)}
+    const normPurchaseBatch=v=>String(v??'').trim().toUpperCase().replace(/\\s+/g,' ');
+    const sameProductBatch=batches.filter(x=>String(x.productId||'')===String(productId)&&normPurchaseBatch(x.batchNumber||x.batch)===normPurchaseBatch(batchNumber));
+    const sameExpiry=sameProductBatch.filter(x=>String(x.expiryDate||x.expiry||'').slice(0,10)===String(expiryDate).slice(0,10));
+    if(sameExpiry.length>1)return alert('இந்த Batch No. மற்றும் Expiry Date-க்கு ஒன்றுக்கு மேற்பட்ட Stock பதிவுகள் உள்ளன. Stock பாதுகாப்புக்காக Purchase சேமிக்கப்படவில்லை. Batch Management-ல் சரிபார்க்கவும்.');
+    if(!sameExpiry.length&&sameProductBatch.length)return alert('இந்த Batch No. ஏற்கனவே வேறு Expiry Date-ல் உள்ளது. தவறான Stock merge ஆகாமல் இருக்க Purchase சேமிக்கப்படவில்லை.');
+    let b=sameExpiry[0]||null;
+    if(b){
+      b.stock=Number(b.stock||0)+qty;b.category=purchase.category;b.manufacturer=purchase.manufacturer;b.manufacturerDetails=purchase.manufacturerDetails;b.cat=purchase.category;b.schedule=purchase.schedule;b.sellingPrice=purchase.sellingPrice;b.mrp=purchase.mrp;
+      // Supplier, purchase cost and GST remain on the individual purchase record.
+    } else {
+      const newBatchId=String(productId)+'__'+String(batchNumber).trim();
+      if(batches.some(x=>String(x.id||'')===newBatchId))return alert('இந்த Batch ID ஏற்கனவே வேறு stock பதிவில் உள்ளது. எந்த மாற்றமும் செய்யப்படவில்லை.');
+      b={id:newBatchId,...purchase,stock:qty};batches.push(b);
+    }
+    purchase.batchId=String(b.id);
     product.stock=batches.filter(x=>String(x.productId)===String(product.id)).reduce((n,x)=>n+Math.max(0,Number(x.stock||0)),0);if(purchase.sellingPrice)product.price=purchase.sellingPrice;product.manufacturer=purchase.manufacturer||product.manufacturer||'';product.manufacturerDetails=purchase.manufacturerDetails||product.manufacturerDetails||'';
-    // Purchase-specific cost/GST are deliberately NOT copied into the product master.
-    // Every Purchase History row keeps its own supplier, rate and GST from the bill.
-    purchases.unshift(purchase); const sm=get('stockMovements',[]);sm.push({id:purchase.id+'_SM',type:'PURCHASE',productId,batchId:productId+'__'+batchNumber,batchNumber,qty,reference:invoice||'PURCHASE',purchasePriceWithGst:purchase.purchasePriceWithGst,createdAt:new Date().toISOString()});
-    set('stockMovements',sm);set('batches',batches);set('products',products);set('purchases',purchases);setPendingPurchases([...getPendingPurchases(),purchase]); schedulePendingPurchaseSync();
+    // Purchase, batch and movement are committed in one IndexedDB transaction.
+    purchases.unshift(purchase); const sm=get('stockMovements',[]).slice();sm.push({id:purchase.id+'_SM',type:'PURCHASE',productId,batchId:b.id,batchNumber,qty,reference:invoice||'PURCHASE',purchasePriceWithGst:purchase.purchasePriceWithGst,createdAt:new Date().toISOString()});
+    await writeLargeMany({stockMovements:sm,batches,purchases});
+    largeCache.stockMovements=sm;largeCache.batches=batches;largeCache.purchases=purchases;
+    set('products',products);setPendingPurchases([...getPendingPurchases(),purchase]); schedulePendingPurchaseSync();
     alert('Purchase saved. Stock increased and Purchase Price + GST calculated automatically.\nSaved safely on this phone.');
     savePurchaseHeaderDefaults();
     ['puProductSearch','puProduct','puBatch','puExpiry','puQty','puCost','puGst','puCostWithGst','puMrp','puSell','puManufacturer'].forEach(id=>{if($(id))$(id).value=''});if($('puMinQty'))$('puMinQty').value='10';if($('puCategory'))$('puCategory').value='Human Medicines';if($('puSchedule'))$('puSchedule').value='';loadPurchaseHeaderDefaults();renderAll()
-  }catch(e){alert('Could not save purchase: '+e.message)}
+  }catch(e){
+    products=purchaseBefore.products;batches=purchaseBefore.batches;purchases=purchaseBefore.purchases;
+    largeCache.batches=batches;largeCache.purchases=purchases;largeCache.stockMovements=purchaseBefore.stockMovements;
+    try{await writeLargeMany({batches,purchases,stockMovements:purchaseBefore.stockMovements});set('products',products)}catch(rollbackError){console.error('Purchase rollback failed:',rollbackError)}
+    alert('Could not save purchase: '+(e?.message||String(e)))
+  }
 };
 
 const PURCHASE_RETURNS_KEY='purchaseReturns';
