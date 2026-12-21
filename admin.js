@@ -473,7 +473,7 @@ async function canonicalizeVerifiedDuplicateBatches(){
     const saleRows=saleMap.get(baseKey)||[];
     const purchaseMoves=relatedMoves.filter(m=>String(m.type||'').toUpperCase()==='PURCHASE');
     const saleMoves=relatedMoves.filter(m=>String(m.type||'').toUpperCase()==='SALE');
-    if(!relatedMoves.length||purchaseMoves.length!==purchaseRows.length||saleMoves.length!==saleRows.length)continue;
+    if(!relatedMoves.length||purchaseMoves.length!==purchaseRows.length)continue;
     const usedPurchase=new Set();
     let valid=true;
     for(const pu of purchaseRows){
