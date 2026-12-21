@@ -1327,19 +1327,20 @@ window.savePurchase=async()=>{
     }
     const productId=product?.id||('product_'+uid());
     const purchase={id:'PU'+Date.now()+Math.random().toString(36).slice(2,8),productId,productName:product?.name||typedName,category,cat:category,schedule,qty,batchNumber,expiryDate,manufacturer,manufacturerDetails:manufacturer,supplier,invoice,purchaseDate:$('puDate').value||today(),purchasePrice:gst.base,purchaseGstRate:gst.rate,purchasePriceWithGst:gst.total,mrp:Number($('puMrp').value)||0,sellingPrice:Number($('puSell').value)||Number(product?.price||0),minQty};
-    if(!product){product={id:productId,name:typedName,cat:purchase.category,category:purchase.category,schedule:purchase.schedule,manufacturer:purchase.manufacturer,manufacturerDetails:purchase.manufacturerDetails,price:purchase.sellingPrice,stock:0,lowStockLevel:minQty,active:true};products.push(product)} else {product.cat=purchase.category;product.category=purchase.category;product.lowStockLevel=minQty;if(purchase.schedule)product.schedule=purchase.schedule;if(purchase.manufacturer)Object.assign(product,{manufacturer:purchase.manufacturer,manufacturerDetails:purchase.manufacturerDetails})}
     const normPurchaseBatch=v=>String(v??'').trim().toUpperCase().replace(/\\s+/g,' ');
     const sameProductBatch=batches.filter(x=>String(x.productId||'')===String(productId)&&normPurchaseBatch(x.batchNumber||x.batch)===normPurchaseBatch(batchNumber));
     const sameExpiry=sameProductBatch.filter(x=>String(x.expiryDate||x.expiry||'').slice(0,10)===String(expiryDate).slice(0,10));
     if(sameExpiry.length>1)return alert('இந்த Batch No. மற்றும் Expiry Date-க்கு ஒன்றுக்கு மேற்பட்ட Stock பதிவுகள் உள்ளன. Stock பாதுகாப்புக்காக Purchase சேமிக்கப்படவில்லை. Batch Management-ல் சரிபார்க்கவும்.');
     if(!sameExpiry.length&&sameProductBatch.length)return alert('இந்த Batch No. ஏற்கனவே வேறு Expiry Date-ல் உள்ளது. தவறான Stock merge ஆகாமல் இருக்க Purchase சேமிக்கப்படவில்லை.');
     let b=sameExpiry[0]||null;
+    const newBatchId=String(productId)+'__'+String(batchNumber).trim();
+    if(!b&&batches.some(x=>String(x.id||'')===newBatchId))return alert('இந்த Batch ID ஏற்கனவே வேறு stock பதிவில் உள்ளது. எந்த மாற்றமும் செய்யப்படவில்லை.');
+    // No master/product mutation occurs until batch identity has passed validation.
+    if(!product){product={id:productId,name:typedName,cat:purchase.category,category:purchase.category,schedule:purchase.schedule,manufacturer:purchase.manufacturer,manufacturerDetails:purchase.manufacturerDetails,price:purchase.sellingPrice,stock:0,lowStockLevel:minQty,active:true};products.push(product)} else {product.cat=purchase.category;product.category=purchase.category;product.lowStockLevel=minQty;if(purchase.schedule)product.schedule=purchase.schedule;if(purchase.manufacturer)Object.assign(product,{manufacturer:purchase.manufacturer,manufacturerDetails:purchase.manufacturerDetails})}
     if(b){
       b.stock=Number(b.stock||0)+qty;b.category=purchase.category;b.manufacturer=purchase.manufacturer;b.manufacturerDetails=purchase.manufacturerDetails;b.cat=purchase.category;b.schedule=purchase.schedule;b.sellingPrice=purchase.sellingPrice;b.mrp=purchase.mrp;
       // Supplier, purchase cost and GST remain on the individual purchase record.
     } else {
-      const newBatchId=String(productId)+'__'+String(batchNumber).trim();
-      if(batches.some(x=>String(x.id||'')===newBatchId))return alert('இந்த Batch ID ஏற்கனவே வேறு stock பதிவில் உள்ளது. எந்த மாற்றமும் செய்யப்படவில்லை.');
       b={id:newBatchId,...purchase,stock:qty};batches.push(b);
     }
     purchase.batchId=String(b.id);
