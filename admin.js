@@ -596,7 +596,7 @@ async function migrateVerifiedSnapshotOnce(){
   currentOrders=mergeBaseline(get('orders',[]),c.orders);
   reminders=mergeBaseline(loadLocalReminders(),c.reminders);
   const moves=mergeBaseline(get('stockMovements',[]),c.stockMovements);
-  set('products',products);set('purchases',purchases);set('batches',batches);set('bills',bills);set('customers',customers);set('suppliers',suppliers);set('orders',currentOrders);persistReminders(reminders);set('stockMovements',moves);
+  set('products',products);set('customers',customers);set('suppliers',suppliers);set('orders',currentOrders);persistReminders(reminders);
   await writeLargeMany({purchases,batches,bills,stockMovements:moves});
   largeCache.purchases=purchases;largeCache.batches=batches;largeCache.bills=bills;largeCache.stockMovements=moves;
   await repairLocalStockConsistency();
@@ -1090,8 +1090,14 @@ async function restoreData(data){
   // not subtract "duplicate" purchases from the snapshot, because that can turn a
   // correct batch quantity into an incorrect one. The stock-integrity reconciliation
   // below handles legacy missing movement/batch links without double-adding stock.
-  for(const name of backupCollections){const rows=Array.isArray(data.collections[name])?data.collections[name]:[];set(name,rows)}
+  const restoredLarge={};
+  for(const name of backupCollections){
+    const rows=Array.isArray(data.collections[name])?data.collections[name]:[];
+    if(LARGE_KEYS.has(name))restoredLarge[name]=rows;else set(name,rows);
+  }
+  await writeLargeMany(restoredLarge);Object.assign(largeCache,restoredLarge);
   products=get('products',[]);currentOrders=get('orders',[]);purchases=get('purchases',[]);batches=get('batches',[]);bills=get('bills',[]);customers=get('customers',[]);reminders=loadLocalReminders();suppliers=get('suppliers',[]);
+  localStorage.removeItem('skm_verified_batch_canonicalized_v1');
   await repairLocalStockConsistency();
   localStorage.setItem('skm_stock_repair_v5_done','yes');
  }
@@ -1414,7 +1420,7 @@ window.returnPurchase=async id=>{
   purchase.returnedQty=Math.max(0,Number(purchase.returnedQty||0))+qty;
   purchase.lastReturnAt=now;purchase.lastReturnReason=reason;
   const pi=purchases.findIndex(x=>String(x.id)===String(purchase.id));if(pi>=0)purchases[pi]=purchase;
-  set(PURCHASE_RETURNS_KEY,returns);set('stockMovements',movements);set('purchases',purchases);
+  set(PURCHASE_RETURNS_KEY,returns);await writeLargeMany({stockMovements:movements,purchases});largeCache.stockMovements=movements;largeCache.purchases=purchases;
   await repairLocalStockConsistency();renderAll();
   alert('Supplier return saved successfully.\nReturned: '+qty+' '+productName+'\nReason: '+reason+'\nStock recalculated automatically.');
 };
@@ -1514,9 +1520,9 @@ window.deletePurchase=async id=>{
      return;
    }
    purchases=remainingPurchases;
-   set('purchases',purchases);
+   const remainingMoves=allMoves.filter(m=>String(m.id)!==String(purchase.id+'_SM'));
+   await writeLargeMany({purchases,stockMovements:remainingMoves});largeCache.purchases=purchases;largeCache.stockMovements=remainingMoves;
    setPendingPurchases(getPendingPurchases().filter(x=>String(x.id)!==String(purchase.id)));
-   set('stockMovements',allMoves.filter(m=>String(m.id)!==String(purchase.id+'_SM')));
    await repairLocalStockConsistency();
    await loadAll();
    alert('Purchase deleted successfully. Stock was recalculated automatically.');
