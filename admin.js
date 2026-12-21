@@ -443,11 +443,14 @@ async function canonicalizeVerifiedDuplicateBatches(){
   // the remaining quantity. Different expiry dates and ambiguous histories are untouched.
   const norm=v=>String(v??'').trim().toUpperCase().replace(/\s+/g,' ');
   const key=(pid,bn)=>String(pid||'')+'\u001f'+norm(bn);
-  const groups=new Map();
+  const groups=new Map(),expirySets=new Map();
   for(const b of batches){
     const pid=String(b?.productId||''),bn=String(b?.batchNumber||b?.batch||'').trim(),expiry=String(b?.expiryDate||b?.expiry||'').slice(0,10);
     if(!pid||!norm(bn))continue;
-    const k=key(pid,bn)+'\u001f'+expiry;
+    const base=key(pid,bn);
+    if(!expirySets.has(base))expirySets.set(base,new Set());
+    expirySets.get(base).add(expiry);
+    const k=base+'\u001f'+expiry;
     if(!groups.has(k))groups.set(k,[]);
     groups.get(k).push(b);
   }
@@ -469,6 +472,8 @@ async function canonicalizeVerifiedDuplicateBatches(){
     const canonicalId=pid+'__'+String(first.batchNumber||first.batch||'').trim();
     let canonical=rows.find(x=>String(x.id||'')===canonicalId);
     const baseKey=key(pid,bn);
+    // If this printed batch number exists under multiple expiry dates, do not merge any row.
+    if((expirySets.get(baseKey)?.size||0)>1||rows.some(x=>['MANUAL','OPENING_STOCK'].includes(String(x.openingStockSource||'').toUpperCase())||Number(x.openingStock||0)>0))continue;
     const relatedMoves=moveMap.get(baseKey)||[];
     const purchaseRows=purchaseMap.get(baseKey)||[];
     const saleRows=saleMap.get(baseKey)||[];
