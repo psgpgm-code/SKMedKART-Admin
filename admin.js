@@ -451,6 +451,14 @@ function canonicalizeVerifiedDuplicateBatches(){
     groups.get(k).push(b);
   }
   const moves=Array.isArray(get('stockMovements',[]))?get('stockMovements',[]):[];
+  // Index the ledgers once; avoid rescanning thousands of bills/movements per batch group on mobile.
+  const moveMap=new Map(),purchaseMap=new Map(),saleMap=new Map();
+  const addIndex=(map,k,row)=>{if(!map.has(k))map.set(k,[]);map.get(k).push(row)};
+  for(const m of moves)addIndex(moveMap,key(m?.productId,m?.batchNumber||m?.batch),m);
+  for(const pu of purchases)addIndex(purchaseMap,key(pu?.productId||pu?.productID,pu?.batchNumber||pu?.batch),pu);
+  for(const bill of bills)for(let i=0;i<(bill?.items||[]).length;i++){
+    const it=bill.items[i];addIndex(saleMap,key(it?.productId,it?.batchNumber||it?.batch),{bill,it,index:i});
+  }
   let changed=false;
   for(const rows of groups.values()){
     if(rows.length!==2)continue;
@@ -459,13 +467,10 @@ function canonicalizeVerifiedDuplicateBatches(){
     const ids=new Set(rows.map(x=>String(x.id||'')).filter(Boolean));
     const canonicalId=pid+'__'+String(first.batchNumber||first.batch||'').trim();
     let canonical=rows.find(x=>String(x.id||'')===canonicalId);
-    const relatedMoves=moves.filter(m=>String(m.productId||'')===pid&&norm(m.batchNumber||m.batch)===bn);
-    const purchaseRows=purchases.filter(p=>String(p.productId||p.productID||'')===pid&&norm(p.batchNumber||p.batch)===bn);
-    const saleRows=[];
-    for(const bill of bills)for(let i=0;i<(bill?.items||[]).length;i++){
-      const it=bill.items[i];
-      if(String(it?.productId||'')===pid&&norm(it?.batchNumber||it?.batch)===bn)saleRows.push({bill,it,index:i});
-    }
+    const baseKey=key(pid,bn);
+    const relatedMoves=moveMap.get(baseKey)||[];
+    const purchaseRows=purchaseMap.get(baseKey)||[];
+    const saleRows=saleMap.get(baseKey)||[];
     const purchaseMoves=relatedMoves.filter(m=>String(m.type||'').toUpperCase()==='PURCHASE');
     const saleMoves=relatedMoves.filter(m=>String(m.type||'').toUpperCase()==='SALE');
     if(!relatedMoves.length||purchaseMoves.length!==purchaseRows.length||saleMoves.length!==saleRows.length)continue;
@@ -519,6 +524,9 @@ function canonicalizeVerifiedDuplicateBatches(){
     set('purchases',purchases);set('bills',bills);set('stockMovements',moves);
     set('purchaseReturns',get('purchaseReturns',[])||[]);
   }
+  // Mark only after the full scan completes; reruns are idempotent and new writes
+  // are protected by exact batch-ID validation in savePurchase().
+  localStorage.setItem('skm_verified_batch_canonicalized_v1','yes');
   return changed;
 }
 
@@ -601,6 +609,7 @@ async function loadAll(force=false){
  if(!configured){
    try{await migrateVerifiedSnapshotOnce()}catch(e){console.error('Verified snapshot migration failed:',e)}
    products=get('products',[]);currentOrders=get('orders',[]);purchases=get('purchases',[]);restoreMissingPurchaseSuppliersFromKnownBackup();batches=get('batches',[]);bills=get('bills',[]);customers=get('customers',[]);reminders=loadLocalReminders();suppliers=get('suppliers',[]);
+   if(localStorage.getItem('skm_verified_batch_canonicalized_v1')!=='yes')try{repairLocalStockConsistency()}catch(e){console.error('One-time stock integrity scan failed:',e)}
    renderAll();return
  }
  if(liveStarted&&!force){renderAll();schedulePendingBillSync();return}
