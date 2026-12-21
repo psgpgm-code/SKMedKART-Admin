@@ -438,6 +438,7 @@ function restoreMissingPurchaseSuppliersFromKnownBackup(){
 }
 
 async function canonicalizeVerifiedDuplicateBatches(){
+  if(localStorage.getItem('skm_verified_batch_canonicalized_v1')==='yes')return false;
   // Only collapse duplicate rows when the purchase + sale ledger independently proves
   // the remaining quantity. Different expiry dates and ambiguous histories are untouched.
   const norm=v=>String(v??'').trim().toUpperCase().replace(/\s+/g,' ');
@@ -599,6 +600,7 @@ async function migrateVerifiedSnapshotOnce(){
   set('products',products);set('customers',customers);set('suppliers',suppliers);set('orders',currentOrders);persistReminders(reminders);
   await writeLargeMany({purchases,batches,bills,stockMovements:moves});
   largeCache.purchases=purchases;largeCache.batches=batches;largeCache.bills=bills;largeCache.stockMovements=moves;
+  localStorage.removeItem('skm_verified_batch_canonicalized_v1');
   await repairLocalStockConsistency();
   localStorage.setItem('skm_verified_snapshot_migrated_v2','yes');
   return true;
