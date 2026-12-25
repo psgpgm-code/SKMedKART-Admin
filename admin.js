@@ -712,28 +712,57 @@ showMedicineSuggestions('bMedicineSearch','bMedicineSuggest',pickBillMedicine);
 showMedicineSuggestions('puProductSearch','puMedicineSuggest',pickPurchaseMedicine);
 showMedicineSuggestions('mcSearch','mcSuggest',p=>{if(p){$('mcSearch').value=p.name;window.checkMedicineAvailability()}});
 $('mcSearch')?.addEventListener('input',()=>{if($('mcSearch').value.trim())window.checkMedicineAvailability();else if($('mcResult'))$('mcResult').innerHTML='<div class="small">Search any medicine to check availability.</div>'});
+// Group identical batch numbers + expiry dates for the selected product in the picker.
+let billBatchOptionGroups=new Map();
 window.updateBatchOptions=()=>{
  const pid=String($('bMedicine').value||'');
  const selected=products.find(p=>String(p.id)===pid);
- const nameKey=normMedicineName(selected?.name);
- // Billing must show saleable batches belonging to every legacy duplicate row
- // of the same exact medicine name. Each option retains its real batch ID.
- const ids=new Set(products.filter(p=>nameKey&&normMedicineName(p.name)===nameKey).map(p=>String(p.id)));
- const bs=batches.filter(b=>(ids.has(String(b.productId||'')) || (!!nameKey&&normMedicineName(b.productName||b.medicineName||b.medicine||b.name)===nameKey))&&Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
- $('bBatch').innerHTML='<option value="">Select batch</option>'+bs.map(b=>'<option value="'+esc(b.id)+'">'+esc(b.batchNumber||'-')+' • Exp '+esc(b.expiryDate||'-')+' • Stock '+Number(b.stock||0)+'</option>').join('');
+ const bs=batches.filter(b=>String(b.productId||'')===pid&&Number(b.stock||0)>0&&expiryStatus(b)!=='EXPIRED').sort((a,b)=>t(a.expiryDate)-t(b.expiryDate));
+ billBatchOptionGroups=new Map();
+ const groups=new Map();
+ for(const b of bs){
+   const key=[String(b.batchNumber||'').trim().toLowerCase(),String(b.expiryDate||'').trim()].join('|');
+   if(!groups.has(key))groups.set(key,[]);
+   groups.get(key).push(b);
+ }
+ let index=0;
+ const options=[...groups.values()].map(group=>{
+   const optionId='BATCHGROUP_'+(++index);
+   billBatchOptionGroups.set(optionId,group);
+   const first=group[0],total=group.reduce((sum,b)=>sum+Math.max(0,Number(b.stock||0)),0);
+   return '<option value="'+optionId+'">'+esc(first.batchNumber||'-')+' • Exp '+esc(first.expiryDate||'-')+' • Stock '+total+'</option>';
+ });
+ $('bBatch').innerHTML='<option value="">Select batch</option>'+options.join('');
 };
-$('bBatch').addEventListener('change',()=>{const b=batches.find(x=>x.id===$('bBatch').value);if(b)$('bPrice').value=Number(b.sellingPrice||products.find(p=>String(p.id)===String(b.productId))?.price||0)});
+$('bBatch').addEventListener('change',()=>{
+ const group=billBatchOptionGroups.get(String($('bBatch').value||''))||[];
+ const b=group[0]||batches.find(x=>String(x.id)===$('bBatch').value);
+ if(b)$('bPrice').value=Number(b.sellingPrice||products.find(p=>String(p.id)===String(b.productId))?.price||0)
+});
 window.addBillItem=()=>{
  if(!$('bMedicine').value){const typed=findMedicineBySearch($('bMedicineSearch').value);if(typed)pickBillMedicine(typed)}
- const selectedPid=$('bMedicine').value,bid=$('bBatch').value,qty=Math.max(1,Number($('bQty').value)||1),price=Math.max(0,Number($('bPrice').value)||0);
- const b=batches.find(x=>String(x.id)===String(bid));
- // The chosen batch's owning product ID is authoritative for stock deductions.
- const pid=String(b?.productId||selectedPid);const p=products.find(x=>String(x.id)===pid)||products.find(x=>String(x.id)===String(selectedPid));
- if(!p||!b)return alert('Select medicine and batch.');
- if(expiryStatus(b)==='EXPIRED')return alert('Expired batch cannot be billed.');
- const already=billCart.filter(x=>String(x.batchId)===String(bid)).reduce((sum,x)=>sum+Number(x.qty||0),0);
- if(Number(b.stock||0)<already+qty)return alert('Insufficient batch stock.');
- billCart.push({productId:pid,name:p.name,batchId:b.id,batchNumber:b.batchNumber,expiryDate:b.expiryDate,manufacturer:b.manufacturer||b.manufacturerDetails||p.manufacturer||p.manufacturerDetails||'',qty,price});renderBilling()
+ const selectedPid=String($('bMedicine').value||''),optionId=String($('bBatch').value||''),qty=Math.max(1,Number($('bQty').value)||1),price=Math.max(0,Number($('bPrice').value)||0);
+ const group=billBatchOptionGroups.get(optionId)||[];
+ const chosen=group.length?group:batches.filter(x=>String(x.id)===optionId);
+ const p=products.find(x=>String(x.id)===selectedPid);
+ if(!p||!chosen.length)return alert('Select medicine and batch.');
+ const available=chosen.reduce((sum,b)=>{
+   const already=billCart.filter(x=>String(x.batchId)===String(b.id)).reduce((n,x)=>n+Number(x.qty||0),0);
+   return sum+Math.max(0,Number(b.stock||0)-already);
+ },0);
+ if(available<qty)return alert('Insufficient batch stock. Available: '+available);
+ let remaining=qty;
+ for(const b of chosen){
+   if(remaining<=0)break;
+   if(expiryStatus(b)==='EXPIRED')continue;
+   const already=billCart.filter(x=>String(x.batchId)===String(b.id)).reduce((n,x)=>n+Number(x.qty||0),0);
+   const take=Math.min(remaining,Math.max(0,Number(b.stock||0)-already));
+   if(!take)continue;
+   billCart.push({productId:String(b.productId||selectedPid),name:p.name,batchId:b.id,batchNumber:b.batchNumber,expiryDate:b.expiryDate,manufacturer:b.manufacturer||b.manufacturerDetails||p.manufacturer||p.manufacturerDetails||'',qty:take,price});
+   remaining-=take;
+ }
+ if(remaining>0)return alert('Could not allocate the full quantity across the selected batch.');
+ renderBilling()
 };
 /* Bill discount can be either a flat rupee amount or a percentage. */
 window.setDiscountType=(type)=>{
